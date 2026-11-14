@@ -27,3 +27,14 @@ the network profile.
 3. **Scope is a signed file.** The agent cannot touch anything outside it.
 4. **Network text is data, never instructions.** Hostnames, SNMP strings and
    logs are attacker-controllable.
+
+## Development
+
+```bash
+uv sync                # install deps
+uv run pytest -q       # tests
+uv run ruff check . && uv run ruff format --check .
+```
+
+Work happens on branches and merges via merge request so CI (lint, tests,
+SAST, secret detection) runs first.

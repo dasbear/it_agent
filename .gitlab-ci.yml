@@ -1,9 +1,27 @@
-# Minimal pipeline: SAST + secret detection only.
+# Lint + tests, plus SAST and secret detection.
 # This agent will hold network credentials, so scanning matters from day one.
-# Add lint/test jobs here once Phase 0 code lands (see docs/ROADMAP.md).
 stages:
   - test
 
 include:
   - template: Security/SAST.gitlab-ci.yml
   - template: Security/Secret-Detection.gitlab-ci.yml
+
+.python:
+  image: python:3.12-slim
+  before_script:
+    - pip install --quiet uv
+    - uv sync --quiet
+
+lint:
+  extends: .python
+  stage: test
+  script:
+    - uv run ruff check .
+    - uv run ruff format --check .
+
+pytest:
+  extends: .python
+  stage: test
+  script:
+    - uv run pytest -q
