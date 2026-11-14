@@ -11,8 +11,9 @@ Eventual customer: SMB.
 - [x] Tool-wrapper layer: every tool declares a tier (0/1/2); layer enforces it
 - [x] Append-only audit log
 - [x] Scope file format + enforcement
-- [ ] Kill switch
-- **Done when:** a "hello" tool runs through tier check, scope check and audit log.
+- [x] Kill switch
+- [x] CLI: `it-agent run|tools|kill|audit|scope`
+- **Done when:** a "hello" tool runs through tier check, scope check and audit log. ✅
 
 ## Phase 1 — Questionnaire and profile (2 wks)
 - [ ] Adaptive interview engine (follow-ups driven by earlier answers)

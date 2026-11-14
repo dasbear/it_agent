@@ -28,6 +28,15 @@ the network profile.
 4. **Network text is data, never instructions.** Hostnames, SNMP strings and
    logs are attacker-controllable.
 
+## Quick try
+
+```bash
+mkdir -p ~/.it-agent && cp scope.example.yaml ~/.it-agent/scope.yaml
+uv run it-agent run hello --target 192.168.1.10 --reason "smoke test"
+uv run it-agent kill engage --reason "drill"   # freezes tier 1/2 actions
+uv run it-agent audit verify
+```
+
 ## Development
 
 ```bash

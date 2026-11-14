@@ -1,0 +1,183 @@
+"""Command line interface.
+
+Exit codes: 0 ok, 1 error or failed verification, 2 usage, 3 denied by the gate,
+4 tool raised an error.
+
+Anyone who can run this CLI is "the operator": ``--approved-by`` is a plain
+name, not authentication. Real approval flows arrive with runbooks (Phase 4).
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import sys
+from pathlib import Path
+
+from it_agent.audit import AuditLog
+from it_agent.gate import Gate
+from it_agent.killswitch import KillSwitch
+from it_agent.scope import ScopeError, load_scope
+from it_agent.tools.builtin import registry
+
+EXIT_OK, EXIT_ERROR, EXIT_DENIED, EXIT_TOOL_ERROR = 0, 1, 3, 4
+
+
+def _home(arg: str | None) -> Path:
+    home = Path(arg or os.environ.get("IT_AGENT_HOME") or Path.home() / ".it-agent")
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return home
+
+
+def _operator() -> str:
+    return f"cli:{getpass.getuser()}"
+
+
+def _parse_kv(items: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise argparse.ArgumentTypeError(f"--arg expects key=value, got {item!r}")
+        out[key] = value
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="it-agent", description="IT_Agent control CLI")
+    p.add_argument("--home", help="state directory (default: $IT_AGENT_HOME or ~/.it-agent)")
+    p.add_argument("--scope", help="scope file (default: <home>/scope.yaml)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    run = sub.add_parser("run", help="call a tool through the gate")
+    run.add_argument("tool")
+    run.add_argument("--target", required=True)
+    run.add_argument("--reason", required=True)
+    run.add_argument("--approved-by")
+    run.add_argument("--actor", help="default: cli:<user>")
+    run.add_argument("--arg", action="append", default=[], metavar="K=V")
+
+    sub.add_parser("tools", help="list registered tools")
+
+    kill = sub.add_parser("kill", help="kill switch")
+    ksub = kill.add_subparsers(dest="kill_cmd", required=True)
+    eng = ksub.add_parser("engage", help="freeze all tier 1 and 2 actions")
+    eng.add_argument("--reason", required=True)
+    ksub.add_parser("release", help="resume tier 1 and 2 actions")
+    ksub.add_parser("status")
+
+    audit = sub.add_parser("audit", help="inspect the audit log")
+    asub = audit.add_subparsers(dest="audit_cmd", required=True)
+    asub.add_parser("verify", help="check the hash chain")
+    tail = asub.add_parser("tail", help="show recent entries")
+    tail.add_argument("-n", type=int, default=10)
+
+    chk = sub.add_parser("scope", help="scope helpers")
+    csub = chk.add_subparsers(dest="scope_cmd", required=True)
+    cc = csub.add_parser("check", help="is a target in scope?")
+    cc.add_argument("target")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    home = _home(args.home)
+    ks = KillSwitch(home / "KILL")
+
+    if args.cmd == "tools":
+        for name in registry.names():
+            t = registry.get(name)
+            print(f"{name}\ttier {int(t.tier)}\t{t.description}")  # type: ignore[union-attr]
+        return EXIT_OK
+
+    if args.cmd == "kill" and args.kill_cmd == "status":
+        info = ks.info()
+        if info is None:
+            print("kill switch: released")
+        else:
+            detail = ", ".join(f"{k}={v}" for k, v in info.items())
+            print(f"kill switch: ENGAGED ({detail})" if detail else "kill switch: ENGAGED")
+        return EXIT_OK
+
+    with AuditLog(home / "audit.db") as audit:
+        if args.cmd == "kill":
+            who = _operator()
+            if args.kill_cmd == "engage":
+                changed = ks.engage(who, args.reason)
+                audit.append(
+                    actor=who,
+                    action="killswitch.engage",
+                    tier=0,
+                    target="local",
+                    reason=args.reason,
+                    result="ok" if changed else "noop:already_engaged",
+                )
+                print("kill switch engaged" if changed else "already engaged (unchanged)")
+            else:
+                changed = ks.release()
+                audit.append(
+                    actor=who,
+                    action="killswitch.release",
+                    tier=1,
+                    target="local",
+                    reason="operator release",
+                    result="ok" if changed else "noop:not_engaged",
+                )
+                print("kill switch released" if changed else "was not engaged")
+            return EXIT_OK
+
+        if args.cmd == "audit":
+            if args.audit_cmd == "verify":
+                res = audit.verify()
+                if res.ok:
+                    print(f"audit log OK ({res.entries} entries), head {audit.head_hash()[:16]}")
+                    return EXIT_OK
+                print(f"AUDIT LOG TAMPERED at id {res.first_bad_id}: {res.problem}")
+                return EXIT_ERROR
+            for e in audit.entries()[-args.n :]:
+                print(
+                    f"{e.id}\t{e.ts}\t{e.actor}\t{e.action}\ttier{e.tier}\t{e.target}\t{e.result}"
+                )
+            return EXIT_OK
+
+        scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
+        try:
+            scope = load_scope(scope_path)
+        except (OSError, ScopeError) as e:
+            print(
+                f"cannot load scope {scope_path}: {e}\n"
+                "copy scope.example.yaml to that path and edit it",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+
+        if args.cmd == "scope":
+            ok = scope.allows(args.target)
+            print(f"{args.target}: {'in scope' if ok else 'OUT of scope'}")
+            return EXIT_OK if ok else EXIT_DENIED
+
+        # run
+        try:
+            kwargs = _parse_kv(args.arg)
+        except argparse.ArgumentTypeError as e:
+            print(e, file=sys.stderr)
+            return EXIT_ERROR
+        gate = Gate(registry, scope, audit, killswitch=ks)
+        res = gate.call(
+            args.tool,
+            actor=args.actor or _operator(),
+            target=args.target,
+            reason=args.reason,
+            approved_by=args.approved_by,
+            **kwargs,
+        )
+        if res.ok:
+            print(res.value)
+            return EXIT_OK
+        print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+        return EXIT_DENIED if res.outcome == "denied" else EXIT_TOOL_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

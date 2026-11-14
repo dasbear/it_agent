@@ -1,7 +1,8 @@
 """The tool gate: the single path through which the agent does anything.
 
-Every call is checked, in order, for: a known tool, a stated reason, the target
-being inside the authorized scope, and the tier's approval requirements. Every
+Every call is checked, in order, for: a known tool, a stated reason, the kill
+switch (tier 1 and 2 only), the target being inside the authorized scope, and
+the tier's approval requirements. Every
 decision, denial included, is written to the audit log. Allowed calls are
 logged *before* they run (write-ahead), so a tool never executes if the audit
 log cannot record it.
@@ -24,6 +25,7 @@ from enum import IntEnum
 from typing import Any
 
 from it_agent.audit import AuditLog
+from it_agent.killswitch import KillSwitch
 from it_agent.scope import Scope
 
 _MAX_DETAIL_CHARS = 500
@@ -86,6 +88,7 @@ class Gate:
     scope: Scope
     audit: AuditLog
     preapproved: Collection[str] = field(default_factory=frozenset)
+    killswitch: KillSwitch | None = None
 
     def call(
         self,
@@ -120,6 +123,8 @@ class Gate:
             return deny("unknown_tool", f"no such tool: {tool_name!r}")
         if not reason or not reason.strip():
             return deny("no_reason", "a reason is required for every call")
+        if tool.tier >= Tier.PROPOSE and self.killswitch and self.killswitch.engaged():
+            return deny("kill_switch", "kill switch is engaged: tier 1 and 2 actions are frozen")
         if not self.scope.allows(target):
             return deny("out_of_scope", f"target {target!r} is outside the authorized scope")
 
