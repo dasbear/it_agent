@@ -5,6 +5,7 @@ description = "Agent that learns a network via questionnaire and discovery, then
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "pydantic>=2.14.3",
     "pyyaml>=6.0.3",
 ]
 
@@ -32,4 +33,4 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "B", "UP", "S"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101"]
+"tests/*" = ["S101", "S106", "S603", "S607"]
