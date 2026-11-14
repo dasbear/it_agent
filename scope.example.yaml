@@ -1,0 +1,7 @@
+# Copy to scope.yaml (git-ignored) and edit.
+# The agent may only touch what is listed here. Anything else is refused and logged.
+version: 1
+name: home-lab
+networks:
+  - 192.168.1.0/24
+hosts: []          # exact hostnames, e.g. proxmox.lab.example (not resolved; matched by name)

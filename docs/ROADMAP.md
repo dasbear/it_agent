@@ -7,10 +7,10 @@ First network: the home lab (Proxmox, Nginx Proxy Manager, Cloudflare, GitLab).
 Eventual customer: SMB.
 
 ## Phase 0 — Foundation (1–2 wks)
-- [ ] Repo skeleton, packaging, lint + test CI alongside SAST/secret detection
-- [ ] Tool-wrapper layer: every tool declares a tier (0/1/2); layer enforces it
-- [ ] Append-only audit log
-- [ ] Scope file format + enforcement
+- [x] Repo skeleton, packaging, lint + test CI alongside SAST/secret detection
+- [x] Tool-wrapper layer: every tool declares a tier (0/1/2); layer enforces it
+- [x] Append-only audit log
+- [x] Scope file format + enforcement
 - [ ] Kill switch
 - **Done when:** a "hello" tool runs through tier check, scope check and audit log.
 

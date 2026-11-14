@@ -4,7 +4,9 @@ version = "0.0.1"
 description = "Agent that learns a network via questionnaire and discovery, then helps run its IT operations."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "pyyaml>=6.0.3",
+]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
