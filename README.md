@@ -37,6 +37,7 @@ uv run it-agent kill engage --reason "drill"   # freezes tier 1/2 actions
 uv run it-agent audit verify
 uv run it-agent interview            # build the network profile; q saves and quits
 uv run it-agent interview --status   # completeness, gaps, next question
+uv run it-agent report               # risks and gaps from the profile (--format json)
 ```
 
 ## Development

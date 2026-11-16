@@ -138,6 +138,15 @@ class Interview:
                     return self._ask(section, q, entity_id)
         return None
 
+    def pending(self) -> list[Ask]:
+        """Everything still to be asked right now (entities added later will add more)."""
+        return [
+            self._ask(section, q, entity_id)
+            for section in self.banks
+            for q, entity_id in self._candidates(section)
+            if self._pending(q, entity_id)
+        ]
+
     def _candidates(self, section: Section):
         """Questions in order; per-entity ones are grouped so each entity is finished in turn."""
         seen: set[str] = set()

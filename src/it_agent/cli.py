@@ -21,6 +21,7 @@ from it_agent.interview import Interview, InterviewState
 from it_agent.interview.session import run_session
 from it_agent.killswitch import KillSwitch
 from it_agent.profile import ProfileError, ProfileStore
+from it_agent.report import build_report, render_json, render_text
 from it_agent.scope import ScopeError, load_scope
 from it_agent.tools.builtin import registry
 
@@ -74,6 +75,27 @@ def _interview(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
     return EXIT_OK
 
 
+def _report(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        state = InterviewState.load(home / "interview.json")
+        rep = build_report(store.load(), state)
+    except (ProfileError, ValueError) as e:
+        print(f"report: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    audit.append(
+        actor=_operator(),
+        action="report.generate",
+        tier=0,
+        target=str(store.path),
+        reason="operator requested risk and gaps report",
+        result="ok",
+        details={"profile_commit": store.head(), "counts": rep.counts()},
+    )
+    print(render_json(rep) if args.format == "json" else render_text(rep))
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="it-agent", description="IT_Agent control CLI")
     p.add_argument("--home", help="state directory (default: $IT_AGENT_HOME or ~/.it-agent)")
@@ -106,6 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
     iv = sub.add_parser("interview", help="interview the operator and build the network profile")
     iv.add_argument("--profile", help="profile directory (default: <home>/profile)")
     iv.add_argument("--status", action="store_true", help="show completeness and gaps, then exit")
+
+    rp = sub.add_parser("report", help="risk and gaps report from the profile")
+    rp.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    rp.add_argument("--format", choices=("text", "json"), default="text")
 
     chk = sub.add_parser("scope", help="scope helpers")
     csub = chk.add_subparsers(dest="scope_cmd", required=True)
@@ -177,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "interview":
             return _interview(args, home, audit)
+        if args.cmd == "report":
+            return _report(args, home, audit)
 
         scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
         try:
