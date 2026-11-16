@@ -20,7 +20,8 @@ Eventual customer: SMB.
       resumable, `it-agent interview`; no model calls yet
 - [x] Question banks: sites/WAN, network gear, servers/hypervisors, identity, email,
       backup, remote access, compliance, on-call, maintenance windows, off-limits systems
-- [x] Versioned network profile (human-readable, diffable): schema, loader, secret lint, git-backed store
+- [x] Versioned network profile (human-readable, diffable): schema, loader, secret lint, git-backed store.
+      Schema v2: multiple domains; v1 profiles migrate automatically on load
 - [x] Risk and gaps report ("backups exist — when was the last restore test?"):
       `it-agent report [--format json]`; rules in `src/it_agent/report/rules.py`
 - **Done when:** a 20-minute lab interview yields a profile rated ~80% right.

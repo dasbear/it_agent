@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from it_agent.profile.facts import Address, Cidr, Clock, Fact, SecretRef, Slug, unknown
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class _Model(BaseModel):
@@ -80,7 +80,17 @@ class NetDevice(_Model):
     site: Slug | None = None
 
 
+class Domain(_Model):
+    id: Slug
+    name: Fact[str] = unknown()  # the domain name itself, e.g. example.com
+    registrar: Fact[str] = unknown()
+    dns_provider: Fact[str] = unknown()  # where its DNS records are managed
+    handles_email: Fact[bool] = unknown()
+    mail_auth_configured: Fact[bool] = unknown()  # SPF, DKIM and DMARC
+
+
 class Network(_Model):
+    domains: list[Domain] = Field(default_factory=list)
     wan: list[WanLink] = Field(default_factory=list)
     subnets: list[Subnet] = Field(default_factory=list)
     devices: list[NetDevice] = Field(default_factory=list)
@@ -149,9 +159,6 @@ class Access(_Model):
 # --- email.yaml -------------------------------------------------------------
 class Email(_Model):
     provider: Fact[str] = unknown()  # google, m365, self-hosted, isp, none
-    domain: Fact[str] = unknown()
-    dns_provider: Fact[str] = unknown()  # where the domain's DNS is managed
-    mail_auth_configured: Fact[bool] = unknown()  # SPF, DKIM and DMARC
     filtering: Fact[str] = unknown()  # spam/phishing filtering in front of mail
     mailbox_count: Fact[int] = unknown()
 
@@ -239,6 +246,7 @@ class Profile(_Model):
         contacts = ids("contact", self.org.contacts)
         ids("wan link", self.network.wan)
         ids("subnet", self.network.subnets)
+        ids("domain", self.network.domains)
         ids("device", self.network.devices)
         hosts = ids("host", self.systems.hosts)
         ids("service", self.systems.services)

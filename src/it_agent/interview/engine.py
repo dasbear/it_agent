@@ -27,7 +27,7 @@ from pydantic import ValidationError
 
 from it_agent.interview.banks import BANKS
 from it_agent.interview.questions import Kind, Question, Section
-from it_agent.profile.facts import NOT_APPLICABLE, Confidence, Fact, Source
+from it_agent.profile.facts import NOT_APPLICABLE, Confidence, Fact, Source, slugify
 from it_agent.profile.models import MaintenanceWindow, Profile, ProfileRefError
 
 _DONT_KNOW = {"?", "dk", "idk", "unknown", "dont know", "don't know", "do not know"}
@@ -59,6 +59,7 @@ class Ask:
     text: str  # prompt with the entity name filled in
     section: str
     options: tuple[str, ...] = ()  # choices, or valid ids for a reference
+    allow_other: bool = False  # a typed value outside ``options`` is accepted
 
 
 @dataclass
@@ -81,11 +82,6 @@ class InterviewState:
             return cls(asked={str(x) for x in data["asked"]})
         except (ValueError, KeyError, TypeError) as e:
             raise ValueError(f"bad interview state: {e}") from e
-
-
-def slugify(name: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    return s[:63].strip("-")
 
 
 def _key(q: Question, entity_id: str | None) -> str:
@@ -204,7 +200,7 @@ class Interview:
         options: tuple[str, ...] = q.choices
         if q.kind is Kind.REF:
             options = tuple(e.id for e in _resolve_list(self.profile, q.ref_to or ""))
-        return Ask(q, entity_id, text, section.id, options)
+        return Ask(q, entity_id, text, section.id, options, q.allow_other)
 
     # -- recording an answer ---------------------------------------------------
     def answer(self, ask: Ask, raw: str) -> str:
@@ -290,6 +286,10 @@ class Interview:
                 return date.fromisoformat(text)
             except ValueError:
                 raise AnswerError("please give a date as YYYY-MM-DD") from None
+        if q.kind is Kind.CHOICE and q.allow_other:
+            # exact match only: a prefix could silently turn "go-daddy" into "google"
+            exact = [c for c in q.choices if c.lower() == low]
+            return exact[0] if exact else text
         if q.kind is Kind.CHOICE:
             hits = [c for c in q.choices if c.lower() == low] or [
                 c for c in q.choices if c.lower().startswith(low)
@@ -403,6 +403,12 @@ class Interview:
     def _clock(text: str) -> str:
         h, m = text.split(":")
         return f"{int(h):02d}:{m}"
+
+    def reopen_gaps(self) -> int:
+        """Forget that unknowns were asked, so they are asked again. Returns how many."""
+        keys = {_key(a.question, a.entity_id) for a in self.gaps()}
+        self.state.asked -= keys
+        return len(keys)
 
     # -- progress ------------------------------------------------------------
     def gaps(self) -> list[Ask]:

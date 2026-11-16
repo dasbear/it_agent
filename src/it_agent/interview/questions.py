@@ -38,6 +38,7 @@ class Question:
     field: str
     kind: Kind = Kind.TEXT
     choices: tuple[str, ...] = ()
+    allow_other: bool = False  # CHOICE only: any other text is accepted as typed
     ref_to: str | None = None  # collection path for Kind.REF
     when: When | None = None
     why: str = ""  # shown on request ("explain it to me")
@@ -45,6 +46,8 @@ class Question:
     def __post_init__(self) -> None:
         if self.kind is Kind.CHOICE and not self.choices:
             raise ValueError(f"{self.id}: choice question needs choices")
+        if self.allow_other and self.kind is not Kind.CHOICE:
+            raise ValueError(f"{self.id}: allow_other only applies to choice questions")
         if self.kind is Kind.REF and not self.ref_to:
             raise ValueError(f"{self.id}: ref question needs ref_to")
 

@@ -63,7 +63,7 @@ def _interview(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
             print(f"gaps (asked, left unknown): {len(iv.gaps())}")
             print(f"next question: {nxt.text if nxt else 'none: interview complete'}")
             return EXIT_OK
-        res = run_session(store, state_path, audit, _operator())
+        res = run_session(store, state_path, audit, _operator(), revisit=args.revisit)
     except (ProfileError, ValueError) as e:
         print(f"interview: {e}", file=sys.stderr)
         return EXIT_ERROR
@@ -127,6 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     iv = sub.add_parser("interview", help="interview the operator and build the network profile")
     iv.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    iv.add_argument(
+        "--revisit", action="store_true", help="ask again the questions answered '?' before"
+    )
     iv.add_argument("--status", action="store_true", help="show completeness and gaps, then exit")
 
     rp = sub.add_parser("report", help="risk and gaps report from the profile")
