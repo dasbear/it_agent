@@ -75,3 +75,12 @@ def test_secret_named_keys_detected():
 )
 def test_benign_content_not_flagged(data):
     assert find_secrets(data) == []
+
+
+def test_unknown_escalation_contact_is_a_ref_error():
+    from it_agent.profile import Profile
+    from it_agent.profile.models import ProfileRefError
+
+    p = Profile.model_validate({"ops": {"escalation_contact": "ghost"}})
+    with pytest.raises(ProfileRefError, match="escalation_contact"):
+        p.check_refs()

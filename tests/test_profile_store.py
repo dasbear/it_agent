@@ -56,6 +56,8 @@ def test_files_are_split_by_domain(store):
         "identity.yaml",
         "backup.yaml",
         "access.yaml",
+        "email.yaml",
+        "compliance.yaml",
         "ops.yaml",
     }
     assert "pve1" in (store.path / "systems.yaml").read_text()
