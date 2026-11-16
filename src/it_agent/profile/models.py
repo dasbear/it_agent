@@ -146,6 +146,25 @@ class Access(_Model):
     tunnel_or_cdn: Fact[str] = unknown()  # cloudflare, tailscale, ...
 
 
+# --- email.yaml -------------------------------------------------------------
+class Email(_Model):
+    provider: Fact[str] = unknown()  # google, m365, self-hosted, isp, none
+    domain: Fact[str] = unknown()
+    dns_provider: Fact[str] = unknown()  # where the domain's DNS is managed
+    mail_auth_configured: Fact[bool] = unknown()  # SPF, DKIM and DMARC
+    filtering: Fact[str] = unknown()  # spam/phishing filtering in front of mail
+    mailbox_count: Fact[int] = unknown()
+
+
+# --- compliance.yaml --------------------------------------------------------
+class Compliance(_Model):
+    frameworks: Fact[str] = unknown()  # CIS, SOC 2, HIPAA, PCI, none
+    regulated_data: Fact[str] = unknown()  # what sensitive data is held, in words
+    cyber_insurance: Fact[bool] = unknown()
+    last_audit: Fact[date] = unknown()
+    data_retention_policy: Fact[str] = unknown()
+
+
 # --- ops.yaml ---------------------------------------------------------------
 class MaintenanceWindow(_Model):
     id: Slug
@@ -165,6 +184,9 @@ class Ops(_Model):
     maintenance_windows: list[MaintenanceWindow] = Field(default_factory=list)
     off_limits: list[OffLimits] = Field(default_factory=list)
     change_policy: Fact[str] = unknown()
+    on_call_process: Fact[str] = unknown()  # who is paged, how, in what order
+    escalation_contact: Slug | None = None  # a contact id
+    outage_notification: Fact[str] = unknown()  # how users hear about an outage
     monitoring: Fact[str] = unknown()
     ticketing: Fact[str] = unknown()
 
@@ -179,6 +201,8 @@ DOMAINS: dict[str, tuple[str, type[_Model]]] = {
     "identity.yaml": ("identity", Identity),
     "backup.yaml": ("backup", Backup),
     "access.yaml": ("access", Access),
+    "email.yaml": ("email", Email),
+    "compliance.yaml": ("compliance", Compliance),
     "ops.yaml": ("ops", Ops),
 }
 
@@ -195,6 +219,8 @@ class Profile(_Model):
     identity: Identity = Field(default_factory=Identity)
     backup: Backup = Field(default_factory=Backup)
     access: Access = Field(default_factory=Access)
+    email: Email = Field(default_factory=Email)
+    compliance: Compliance = Field(default_factory=Compliance)
     ops: Ops = Field(default_factory=Ops)
 
     def check_refs(self) -> None:
@@ -233,6 +259,7 @@ class Profile(_Model):
             ref("host", f"host {h.id}", h.runs_on, hosts)
             if h.runs_on == h.id:
                 problems.append(f"host {h.id}: cannot run on itself")
+        ref("contact", "ops escalation_contact", self.ops.escalation_contact, contacts)
         for sv in self.systems.services:
             ref("host", f"service {sv.id}", sv.host, hosts)
             ref("contact", f"service {sv.id}", sv.owner, contacts)

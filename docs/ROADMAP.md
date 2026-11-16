@@ -18,11 +18,8 @@ Eventual customer: SMB.
 ## Phase 1 — Questionnaire and profile (2 wks)
 - [x] Adaptive interview engine (follow-ups driven by earlier answers): deterministic,
       resumable, `it-agent interview`; no model calls yet
-- [ ] Question banks (done: sites, WAN/devices, hosts/services, identity, access, backup,
-      maintenance windows, off-limits, ops tooling; still to add: email, compliance, on-call detail):
-      sites/WAN, network gear, servers/hypervisors, identity,
-      email, backup, remote access, compliance, on-call, maintenance windows,
-      off-limits systems
+- [x] Question banks: sites/WAN, network gear, servers/hypervisors, identity, email,
+      backup, remote access, compliance, on-call, maintenance windows, off-limits systems
 - [x] Versioned network profile (human-readable, diffable): schema, loader, secret lint, git-backed store
 - [ ] Risk and gaps report ("backups exist — when was the last restore test?")
 - **Done when:** a 20-minute lab interview yields a profile rated ~80% right.

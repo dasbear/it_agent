@@ -294,3 +294,63 @@ def test_full_walkthrough_ends_with_none_and_valid_profile():
     iv.profile.check_refs()
     assert iv.next() is None
     assert len(iv.gaps()) > 10
+
+
+def _until(iv, qid):
+    while (ask := iv.next()) and ask.question.id != qid:
+        iv.answer(ask, "skip")
+    assert ask is not None, qid
+    return ask
+
+
+def test_no_email_prunes_the_email_branch():
+    iv = make()
+    ask = _until(iv, "email.provider")
+    iv.answer(ask, "none")
+    assert iv.profile.email.provider.value == "none"
+    assert iv.next().section == "backup"
+
+
+def test_email_followups_when_hosted():
+    iv = make()
+    iv.answer(_until(iv, "email.provider"), "goo")
+    ask = iv.next()
+    assert ask.question.id == "email.domain"
+    iv.answer(ask, "example.com")
+    iv.answer(_until(iv, "email.mail_auth"), "no")
+    assert iv.profile.email.mail_auth_configured.value is False
+
+
+def test_compliance_followups_pruned_when_none_apply():
+    iv = make()
+    iv.answer(_until(iv, "compliance.frameworks"), "none")  # generic n/a path
+    assert iv.profile.compliance.frameworks.value == "not_applicable"
+    assert iv.next().question.id == "compliance.insurance"
+
+
+def test_compliance_followups_when_framework_named():
+    iv = make()
+    iv.answer(_until(iv, "compliance.frameworks"), "HIPAA")
+    assert iv.next().question.id == "compliance.regulated_data"
+    iv.answer(_until(iv, "compliance.last_audit"), "2026-03-01")
+    assert iv.profile.compliance.last_audit.value == date(2026, 3, 1)
+
+
+def test_escalation_contact_must_be_a_known_contact():
+    iv = make()
+    iv.answer(_until(iv, "org.contacts"), "Dylan, Sam")
+    ask = _until(iv, "ops.escalation")
+    assert ask.options == ("dylan", "sam")
+    with pytest.raises(AnswerError):
+        iv.answer(ask, "bob")
+    iv.answer(ask, "sam")
+    assert iv.profile.ops.escalation_contact == "sam"
+
+
+def test_escalation_question_skipped_without_contacts():
+    iv = make()
+    seen = []
+    while ask := iv.next():
+        seen.append(ask.question.id)
+        iv.answer(ask, "skip")
+    assert "ops.on_call_process" in seen and "ops.escalation" not in seen
