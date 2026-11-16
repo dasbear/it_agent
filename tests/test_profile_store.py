@@ -138,3 +138,76 @@ def test_hand_edit_is_picked_up_and_committed(store):
         ["git", "status", "--porcelain"], cwd=store.path, capture_output=True, text=True, check=True
     ).stdout
     assert status == ""
+
+
+# --- schema v1 -> v2: one email domain became a list of domains ------------------
+V1_EMAIL = """\
+provider:
+  value: unknown
+domain:
+  value: example.com
+  source: interview
+  confidence: stated
+  as_of: '2026-11-16'
+dns_provider:
+  value: cloudflare
+  source: interview
+  confidence: stated
+mail_auth_configured:
+  value: true
+  source: interview
+  confidence: stated
+filtering:
+  value: nothing
+  source: interview
+  confidence: stated
+"""
+
+
+def _v1(store, email=V1_EMAIL):
+    store.path.mkdir(parents=True)
+    (store.path / "profile.yaml").write_text("schema_version: 1\nname: lab\n")
+    (store.path / "email.yaml").write_text(email)
+
+
+def test_v1_email_domain_migrates_to_a_domain_entity(store):
+    _v1(store)
+    p = store.load()
+    d = p.network.domains[0]
+    assert d.id == "example-com" and d.name.value == "example.com"
+    assert d.dns_provider.value == "cloudflare"
+    assert d.mail_auth_configured.value is True
+    assert d.handles_email.value is True and d.handles_email.source == "inferred"
+    assert p.email.filtering.value == "nothing"  # untouched fields survive
+    assert p.meta.schema_version == 2
+    assert p.meta.name == "lab"
+
+
+def test_migration_persists_on_save_and_is_stable(store):
+    _v1(store)
+    p = store.load()
+    store.save(p, "migrate")
+    assert "domain:" not in (store.path / "email.yaml").read_text().replace("domains", "")
+    assert store.load() == p  # second load is a no-op migration
+    assert store.save(p, "again") == store.head()  # nothing changed, no new commit
+
+
+def test_v1_with_no_known_domain_data_just_bumps_version(store):
+    _v1(store, "provider:\n  value: unknown\ndomain:\n  value: unknown\n")
+    p = store.load()
+    assert p.network.domains == [] and p.meta.schema_version == 2
+
+
+def test_v1_unusable_domain_name_gets_fallback_id(store):
+    _v1(
+        store,
+        "domain:\n  value: '???'\n  source: interview\n  confidence: stated\n",
+    )
+    assert store.load().network.domains[0].id == "domain-1"
+
+
+def test_v1_migration_keeps_existing_network_domains_list(store):
+    _v1(store)
+    (store.path / "network.yaml").write_text("domains:\n  - id: other-org\n")
+    ids = [d.id for d in store.load().network.domains]
+    assert ids == ["other-org", "example-com"]

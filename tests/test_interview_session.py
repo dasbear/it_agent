@@ -132,3 +132,41 @@ def test_cli_reports_corrupt_state(tmp_path, monkeypatch, capsys):
     (tmp_path / "interview.json").write_text("{nope")
     assert main(["interview", "--status"]) == 1
     assert "bad interview state" in capsys.readouterr().err
+
+
+def test_revisit_reasks_unknowns_and_open_choice_hint_is_shown(env):
+    store, state, audit = env
+    run_session(store, state, audit, "t", scripted(["?", "q"]), lambda _: None)
+    lines, say = out()
+    prompts: list[str] = []
+
+    def ask_input(prompt):
+        prompts.append(prompt)
+        return "q"
+
+    run_session(store, state, audit, "t", ask_input, say, revisit=True)
+    assert "Re-asking 1 question(s)" in "\n".join(lines)
+    assert "organisation or household" in prompts[0]
+
+    prompts.clear()
+    # walk to the email provider question; its hint must say free text is welcome
+    answers = iter(["Lab", "1", "none", "none", "none", "none", "none", "none", "none"])
+
+    def walk(prompt):
+        prompts.append(prompt)
+        if "Who hosts your email" in prompt:
+            return "q"
+        return next(answers, "skip")
+
+    run_session(store, state, audit, "t", walk, lambda _: None)
+    email = next(p for p in prompts if "Who hosts your email" in p)
+    assert "or type your own" in email and "google" in email
+
+
+def test_cli_revisit_flag(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("IT_AGENT_HOME", str(tmp_path))
+    answers = iter(["?", "q", "q"])
+    monkeypatch.setattr("builtins.input", lambda _="": next(answers))
+    assert main(["interview"]) == 0
+    assert main(["interview", "--revisit"]) == 0
+    assert "Re-asking 1 question(s)" in capsys.readouterr().out

@@ -28,6 +28,10 @@ def _has_email(p: Profile, _e: object) -> bool:
     return not _is(p.email.provider, "none")
 
 
+def _domain_has_email(p: Profile, domain) -> bool:
+    return _is(domain.handles_email, True)
+
+
 def _regulated(p: Profile, _e: object) -> bool:
     f = p.compliance.frameworks
     return f.value != NOT_APPLICABLE and not _is(f, "none")
@@ -66,6 +70,7 @@ SITES = Section(
             "org.sites[].kind",
             Kind.CHOICE,
             ("office", "home", "datacenter", "colo", "cloud"),
+            allow_other=True,
         ),
         Question(
             "org.contacts",
@@ -103,7 +108,8 @@ WAN = Section(
             "What type of connection is {entity}?",
             "network.wan[].link_type",
             Kind.CHOICE,
-            ("fibre", "cable", "dsl", "lte", "satellite", "other"),
+            ("fibre", "cable", "dsl", "lte", "satellite"),
+            allow_other=True,
         ),
         Question(
             "wan.static_ip",
@@ -146,6 +152,7 @@ WAN = Section(
             "network.devices[].role",
             Kind.CHOICE,
             ("router", "firewall", "switch", "ap", "modem"),
+            allow_other=True,
         ),
         Question(
             "device.vendor",
@@ -163,6 +170,7 @@ WAN = Section(
             "network.devices[].managed_via",
             Kind.CHOICE,
             ("web ui", "ssh", "api", "cloud controller"),
+            allow_other=True,
         ),
         Question(
             "net.dns",
@@ -249,6 +257,7 @@ SYSTEMS = Section(
             "systems.hosts[].managed_via",
             Kind.CHOICE,
             ("ssh", "rdp", "web ui", "api", "console"),
+            allow_other=True,
         ),
         Question(
             "sys.services",
@@ -289,6 +298,7 @@ IDENTITY = Section(
             "identity.provider",
             Kind.CHOICE,
             ("ad", "entra", "google", "local", "none"),
+            allow_other=True,
         ),
         Question(
             "id.sso",
@@ -350,26 +360,39 @@ EMAIL = Section(
             "email.provider",
             Kind.CHOICE,
             ("google", "m365", "self-hosted", "isp", "none"),
+            allow_other=True,
         ),
         Question(
-            "email.domain",
-            "What is your main domain name?",
-            "email.domain",
-            when=_has_email,
+            "net.domains",
+            "Which domain names do you own or manage? List all of them, "
+            "even ones that don't handle email.",
+            "network.domains",
+            Kind.ENTITIES,
+            why="Domains expire and their DNS is a quiet single point of failure.",
         ),
         Question(
-            "email.dns_provider",
-            "Where is that domain's DNS managed? (Cloudflare, registrar, ...)",
-            "email.dns_provider",
-            when=_has_email,
-            why="Expiring domains and bad DNS records are quiet causes of outages.",
+            "domain.registrar",
+            "Where is {entity} registered?",
+            "network.domains[].registrar",
         ),
         Question(
-            "email.mail_auth",
-            "Are SPF, DKIM and DMARC set up for the domain?",
-            "email.mail_auth_configured",
+            "domain.dns_provider",
+            "Where is the DNS for {entity} managed? (Cloudflare, registrar, ...)",
+            "network.domains[].dns_provider",
+        ),
+        Question(
+            "domain.handles_email",
+            "Is {entity} used for email?",
+            "network.domains[].handles_email",
             Kind.BOOL,
             when=_has_email,
+        ),
+        Question(
+            "domain.mail_auth",
+            "Are SPF, DKIM and DMARC set up for {entity}?",
+            "network.domains[].mail_auth_configured",
+            Kind.BOOL,
+            when=_domain_has_email,
             why="Without them your mail is easy to spoof and may land in spam.",
         ),
         Question(

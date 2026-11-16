@@ -93,16 +93,37 @@ def test_bad_answers_reask_the_same_question():
     assert iv.profile.org.user_count.value == 1200
 
 
-def test_choice_accepts_unique_prefix_only():
+def test_strict_choice_accepts_unique_prefix_only():
     iv = make()
-    drive(iv, ["Lab", "2", "home"])
+    iv.answer(_until(iv, "sys.hosts"), "pve1")
     ask = iv.next()
+    assert ask.question.id == "host.kind" and not ask.allow_other
     with pytest.raises(AnswerError):
-        iv.answer(ask, "c")  # colo and cloud
-    with pytest.raises(AnswerError):
-        iv.answer(ask, "castle")
-    iv.answer(ask, "dat")
-    assert iv.profile.org.sites[0].kind.value == "datacenter"
+        iv.answer(ask, "toaster")
+    iv.answer(ask, "ph")
+    assert iv.profile.systems.hosts[0].kind.value == "physical"
+
+
+def test_open_choice_takes_exact_listed_value_or_free_text_never_a_prefix():
+    def provider(text):
+        iv = make()
+        ask = _until(iv, "email.provider")
+        assert ask.allow_other and "google" in ask.options
+        iv.answer(ask, text)
+        fact = iv.profile.email.provider
+        return fact.value, fact.source
+
+    assert provider("Fastmail") == ("Fastmail", "interview")
+    assert provider("GOOGLE")[0] == "google"  # exact, case-insensitive: normalised
+    assert provider("go-daddy")[0] == "go-daddy"
+    assert provider("g")[0] == "g"  # not silently expanded to "google"
+
+
+def test_open_identity_provider_keeps_followups_but_none_still_prunes():
+    iv = make()
+    iv.answer(_until(iv, "id.provider"), "okta")
+    assert iv.profile.identity.provider.value == "okta"
+    assert iv.next().question.id == "id.sso"
 
 
 def test_dont_know_leaves_unknown_and_does_not_reask_but_is_a_gap():
@@ -303,22 +324,71 @@ def _until(iv, qid):
     return ask
 
 
-def test_no_email_prunes_the_email_branch():
+def test_no_email_still_asks_about_domains_but_not_email_followups():
     iv = make()
-    ask = _until(iv, "email.provider")
-    iv.answer(ask, "none")
-    assert iv.profile.email.provider.value == "none"
-    assert iv.next().section == "backup"
-
-
-def test_email_followups_when_hosted():
-    iv = make()
-    iv.answer(_until(iv, "email.provider"), "goo")
+    iv.answer(_until(iv, "email.provider"), "none")
     ask = iv.next()
-    assert ask.question.id == "email.domain"
+    assert ask.question.id == "net.domains"
     iv.answer(ask, "example.com")
-    iv.answer(_until(iv, "email.mail_auth"), "no")
-    assert iv.profile.email.mail_auth_configured.value is False
+    ids = []
+    while (ask := iv.next()) and ask.section == "email":
+        ids.append(ask.question.id)
+        iv.answer(ask, "skip")
+    assert ids == ["domain.registrar", "domain.dns_provider"]
+
+
+def test_multiple_domains_each_get_their_own_questions():
+    iv = make()
+    iv.answer(_until(iv, "email.provider"), "m365")
+    iv.answer(iv.next(), "a.com, b.org")
+    assert [d.id for d in iv.profile.network.domains] == ["a-com", "b-org"]
+    assert iv.profile.network.domains[0].name.value == "a.com"
+    seen = []
+    while (ask := iv.next()) and ask.section == "email" and ask.question.id.startswith("domain."):
+        seen.append((ask.question.id, ask.entity_id))
+        iv.answer(ask, "skip")
+    assert seen == [
+        ("domain.registrar", "a-com"),
+        ("domain.dns_provider", "a-com"),
+        ("domain.handles_email", "a-com"),
+        ("domain.registrar", "b-org"),
+        ("domain.dns_provider", "b-org"),
+        ("domain.handles_email", "b-org"),
+    ]
+
+
+def test_mail_auth_only_asked_for_domains_that_handle_email():
+    iv = make()
+    iv.answer(_until(iv, "email.provider"), "m365")
+    iv.answer(iv.next(), "a.com, b.org")
+    asked = []
+    while (ask := iv.next()) and ask.section == "email":
+        asked.append((ask.question.id, ask.entity_id))
+        if ask.question.id == "domain.handles_email":
+            iv.answer(ask, "yes" if ask.entity_id == "a-com" else "no")
+        else:
+            iv.answer(ask, "skip")
+    assert ("domain.mail_auth", "a-com") in asked
+    assert ("domain.mail_auth", "b-org") not in asked
+
+
+def test_domain_answers_land_on_the_domain():
+    iv = make()
+    iv.answer(_until(iv, "email.provider"), "google")
+    iv.answer(iv.next(), "example.com")
+    iv.answer(_until(iv, "domain.handles_email"), "yes")
+    iv.answer(iv.next(), "no")
+    d = iv.profile.network.domains[0]
+    assert d.handles_email.value is True and d.mail_auth_configured.value is False
+
+
+def test_reopen_gaps_asks_unknowns_again_but_not_answers():
+    iv = make()
+    drive(iv, ["Lab", "?"])
+    assert iv.next().question.id == "org.sites"
+    assert iv.reopen_gaps() == 1
+    assert iv.next().question.id == "org.user_count"
+    assert iv.profile.org.name.value == "Lab"
 
 
 def test_compliance_followups_pruned_when_none_apply():

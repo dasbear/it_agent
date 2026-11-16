@@ -20,6 +20,7 @@ from it_agent.report.model import Finding, Kind, Severity
 
 H, M, L = Severity.HIGH, Severity.MEDIUM, Severity.LOW
 
+_ABSENT = re.compile(r"^\W*(none|nothing|no|nope|nada|nil|n/?a|not (really|yet))\b", re.I)
 _NO_CADENCE = re.compile(r"\b(never|none|no schedule|ad[ -]?hoc|whenever|manual|irregular)\b", re.I)
 STALE_DAYS = 365
 
@@ -34,6 +35,11 @@ def _false(f: Fact) -> bool:
 
 def _na(f: Fact) -> bool:
     return f.value == NOT_APPLICABLE
+
+
+def _absent(f: Fact) -> bool:
+    """Not applicable, or free text that says there is nothing ("nothing", "no", "none yet")."""
+    return _na(f) or (f.known and bool(_ABSENT.match(str(f.value))))
 
 
 def _poor_cadence(f: Fact) -> bool:
@@ -122,7 +128,7 @@ def identity(p: Profile, today: date) -> Iterator[Finding]:
             "A single stolen password is enough to take over an account.",
             "Enforce MFA for admins first, then everyone.",
         )
-    if _na(i.offboarding_process):
+    if _absent(i.offboarding_process):
         yield _risk(
             "identity.no-offboarding",
             M,
@@ -131,15 +137,19 @@ def identity(p: Profile, today: date) -> Iterator[Finding]:
             "Write a short offboarding checklist covering accounts, email and devices.",
         )
     e = p.email
-    if _false(e.mail_auth_configured):
+    unauth = [
+        d.id for d in p.network.domains if _true(d.handles_email) and _false(d.mail_auth_configured)
+    ]
+    if unauth:
         yield _risk(
             "email.no-mail-auth",
             M,
-            "SPF, DKIM and DMARC are not all set up",
-            "Others can spoof your domain and your own mail may be marked as spam.",
+            f"{len(unauth)} mail domain(s) lack SPF, DKIM or DMARC",
+            "Others can spoof these domains and your own mail may be marked as spam.",
             "Publish SPF and DKIM records, then DMARC in monitoring mode.",
+            unauth,
         )
-    if _na(e.filtering):
+    if _absent(e.filtering):
         yield _risk(
             "email.no-filtering",
             L,
@@ -182,7 +192,7 @@ def exposure(p: Profile, today: date) -> Iterator[Finding]:
             "Internet-facing systems share one flat network",
             "A compromised exposed system can reach everything else.",
             "Put exposed systems on their own VLAN with firewall rules to the rest.",
-            [_name(h) for h in exposed_hosts] + [_name(s) for s in exposed_services],
+            [f"host {h.id}" for h in exposed_hosts] + [f"service {s.id}" for s in exposed_services],
         )
     fw = [_name(d) for d in p.network.devices if _poor_cadence(d.firmware_cadence)]
     if fw:
@@ -243,7 +253,7 @@ def operations(p: Profile, today: date) -> Iterator[Finding]:
             "Name a backup person and keep recovery notes and credentials accessible to them.",
             [p.org.contacts[0].id],
         )
-    if high and _na(p.ops.on_call_process):
+    if high and _absent(p.ops.on_call_process):
         yield _risk(
             "ops.no-on-call",
             M,
@@ -252,7 +262,7 @@ def operations(p: Profile, today: date) -> Iterator[Finding]:
             "Define who is contacted, how, and who is next.",
             [_name(s) for s in high],
         )
-    if _na(p.ops.monitoring):
+    if _absent(p.ops.monitoring):
         yield _risk(
             "ops.no-monitoring",
             M,
@@ -260,7 +270,7 @@ def operations(p: Profile, today: date) -> Iterator[Finding]:
             "Failures, full disks and expiring certificates are found by users instead.",
             "Start with uptime and disk and certificate checks; this agent can do them.",
         )
-    if _na(p.ops.change_policy):
+    if _absent(p.ops.change_policy):
         yield _risk(
             "ops.no-change-policy",
             L,

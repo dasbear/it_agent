@@ -73,11 +73,18 @@ def test_mfa_offboarding_and_email_rules():
     found = rules(
         profile(
             identity={"mfa_enforced": f(False), "offboarding_process": NA},
-            email={"mail_auth_configured": f(False), "filtering": NA},
+            network={
+                "domains": [
+                    {"id": "a-com", "handles_email": f(True), "mail_auth_configured": f(False)},
+                    {"id": "b-com", "handles_email": f(False), "mail_auth_configured": f(False)},
+                ]
+            },
+            email={"filtering": f("nothing")},
         )
     )
     assert found["identity.no-mfa"].severity is Severity.HIGH
     assert {"identity.no-offboarding", "email.no-mail-auth", "email.no-filtering"} <= found.keys()
+    assert found["email.no-mail-auth"].subjects == ("a-com",)  # b-com handles no email
 
 
 def test_exposed_unpatched_is_high_and_separate_from_internal():
@@ -238,3 +245,25 @@ def test_cli_report_on_empty_home_and_bad_state(tmp_path, monkeypatch, capsys):
     (tmp_path / "interview.json").write_text("{nope")
     assert main(["report"]) == 1
     assert "bad interview state" in capsys.readouterr().err
+
+
+def test_flat_network_subjects_are_typed_so_same_names_are_distinguishable():
+    p = profile(
+        network={"subnets": [{"id": "lan", "cidr": f("192.168.1.0/24")}]},
+        systems={
+            "hosts": [{"id": "plex", "internet_exposed": f(True)}],
+            "services": [{"id": "plex", "internet_exposed": f(True)}],
+        },
+    )
+    assert rules(p)["network.flat"].subjects == ("host plex", "service plex")
+
+
+def test_gap_titles_name_the_field_not_the_prompt():
+    iv = Interview(profile(network={"devices": [{"id": "fw"}]}), today=TODAY)
+    while ask := iv.next():
+        iv.answer(ask, "?" if ask.question.kind.value != "entities" else "none")
+    titles = {g.rule: g.title for g in build_report(iv.profile, iv.state, TODAY).gaps}
+    assert titles["gap.device.address"] == "Unknown: devices: address"
+    assert titles["gap.backup.exists"] == "Unknown: backup: exists"
+    assert titles["gap.ops.windows"] == "Unknown: ops: maintenance windows"
+    assert not any("each one" in t for t in titles.values())

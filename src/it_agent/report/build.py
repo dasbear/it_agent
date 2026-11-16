@@ -21,7 +21,8 @@ _GAP_WEIGHT: dict[str, Severity] = {
     "host.backup_covered": Severity.MEDIUM,
     "id.mfa": Severity.HIGH,
     "id.offboarding": Severity.MEDIUM,
-    "email.mail_auth": Severity.MEDIUM,
+    "domain.mail_auth": Severity.MEDIUM,
+    "domain.dns_provider": Severity.LOW,
     "ops.on_call_process": Severity.MEDIUM,
     "ops.monitoring": Severity.MEDIUM,
     "ops.windows": Severity.MEDIUM,
@@ -71,7 +72,7 @@ def build_report(
                 rule=f"gap.{qid}",
                 kind=Kind.GAP,
                 severity=_GAP_WEIGHT.get(qid, Severity.LOW),
-                title=f"Unknown: {_generic(q.prompt)}",
+                title=f"Unknown: {_field_label(q.field)}",
                 why=q.why or "Without this the agent has to guess.",
                 fix="Find out and re-run the interview, or let discovery establish it.",
                 subjects=tuple(a.entity_id for a in asks if a.entity_id),
@@ -89,6 +90,10 @@ def build_report(
     )
 
 
-def _generic(prompt: str) -> str:
-    """Prompt text without the per-entity name, for grouped findings."""
-    return " ".join(prompt.replace("{entity}", "each one").split())
+def _field_label(path: str) -> str:
+    """'network.devices[].address' -> 'devices: address'; 'backup.exists' -> 'backup: exists'."""
+    head, sep, attr = path.partition("[].")
+    if sep:
+        return f"{head.split('.')[-1]}: {attr}".replace("_", " ")
+    *parent, last = path.split(".")
+    return (f"{parent[-1]}: {last}" if parent else last).replace("_", " ")

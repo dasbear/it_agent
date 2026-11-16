@@ -9,6 +9,7 @@ and gaps, not_applicable ("we have no AD") closes a branch of questions.
 from __future__ import annotations
 
 import ipaddress
+import re
 from collections.abc import Iterator
 from datetime import date
 from enum import StrEnum
@@ -39,6 +40,11 @@ class Confidence(StrEnum):
     STATED = "stated"  # the operator said it
     OBSERVED = "observed"  # a tool saw it
     GUESSED = "guessed"
+
+
+def slugify(name: str) -> str:
+    """Turn a display name into an entity id; '' if nothing usable is left."""
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:63].strip("-")
 
 
 def _check_address(v: str) -> str:

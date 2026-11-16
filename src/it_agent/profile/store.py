@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
+from it_agent.profile.facts import slugify
 from it_agent.profile.lint import find_secrets
 from it_agent.profile.models import DOMAINS, SCHEMA_VERSION, Profile, ProfileRefError
 
@@ -93,7 +94,47 @@ class ProfileStore:
         return self._build(data)
 
     @staticmethod
-    def _build(data: dict[str, Any]) -> Profile:
+    def _migrate(data: dict[str, Any]) -> None:
+        """Bring older on-disk data up to SCHEMA_VERSION in memory (saving persists it)."""
+        meta = data.get("meta")
+        if not isinstance(meta, dict) or meta.get("schema_version", SCHEMA_VERSION) != 1:
+            return
+        # v1 -> v2: one email domain became a list of domains under network.
+        email = data.get("email")
+        legacy = {}
+        if isinstance(email, dict):
+            legacy = {
+                k: email.pop(k)
+                for k in ("domain", "dns_provider", "mail_auth_configured")
+                if k in email
+            }
+
+        def known(f: Any) -> bool:
+            return isinstance(f, dict) and f.get("value") not in (None, "unknown")
+
+        if any(known(f) for f in legacy.values()):
+            name = legacy.get("domain")
+            did = slugify(str(name["value"])) if known(name) else ""
+            domain: dict[str, Any] = {"id": did or "domain-1"}
+            if "domain" in legacy:
+                domain["name"] = legacy["domain"]
+            for k in ("dns_provider", "mail_auth_configured"):
+                if k in legacy:
+                    domain[k] = legacy[k]
+            if known(legacy.get("mail_auth_configured")):
+                domain["handles_email"] = {
+                    "value": True,
+                    "source": "inferred",
+                    "confidence": "guessed",
+                    "note": "migrated from schema 1: mail auth was answered, so mail is used",
+                }
+            net = data.setdefault("network", {})
+            net.setdefault("domains", []).append(domain)
+        meta["schema_version"] = SCHEMA_VERSION
+
+    @classmethod
+    def _build(cls, data: dict[str, Any]) -> Profile:
+        cls._migrate(data)
         findings = find_secrets(data)
         if findings:
             raise ProfileError("possible secrets in profile: " + "; ".join(findings))

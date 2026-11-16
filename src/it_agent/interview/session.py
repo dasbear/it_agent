@@ -38,10 +38,13 @@ def run_session(
     actor: str,
     ask_input: Callable[[str], str] | None = None,
     say: Callable[[str], None] = print,
+    revisit: bool = False,
 ) -> SessionResult:
     iv = Interview(store.load(), InterviewState.load(state_path))
     titles = {s.id: s.title for s in BANKS}
     ask_input = ask_input or input
+    if revisit:
+        say(f"Re-asking {iv.reopen_gaps()} question(s) you previously didn't know.")
     result = SessionResult(answered=0, saved_commits=0, finished=False, commit=None)
     current_section: str | None = None
 
@@ -76,7 +79,9 @@ def run_session(
                     save(titles[current_section])
                 current_section = ask.section
                 say(f"\n== {titles[ask.section]} ==")
-            hint = f" [{'/'.join(ask.options)}]" if ask.options else ""
+            hint = f" [{'/'.join(ask.options)}{' or type your own' if ask.allow_other else ''}]"
+            if not ask.options:
+                hint = ""
             while True:
                 try:
                     raw = ask_input(f"{ask.text}{hint}\n> ")
