@@ -12,17 +12,22 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
 from it_agent.audit import AuditLog
+from it_agent.discovery import Exclusions, Inventory, reconcile
+from it_agent.discovery.probe import SystemProber
+from it_agent.discovery.tools import discovery_registry
 from it_agent.gate import Gate
 from it_agent.interview import Interview, InterviewState
 from it_agent.interview.session import run_session
 from it_agent.killswitch import KillSwitch
 from it_agent.profile import ProfileError, ProfileStore
 from it_agent.report import build_report, render_json, render_text
-from it_agent.scope import ScopeError, load_scope
+from it_agent.report.render import clean
+from it_agent.scope import Scope, ScopeError, load_scope
 from it_agent.tools.builtin import registry
 
 EXIT_OK, EXIT_ERROR, EXIT_DENIED, EXIT_TOOL_ERROR = 0, 1, 3, 4
@@ -75,12 +80,99 @@ def _interview(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
     return EXIT_OK
 
 
+def _discover_sweep(
+    args: argparse.Namespace, home: Path, scope: Scope, audit: AuditLog, ks: KillSwitch
+) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        exclusions = Exclusions.from_profile(store.load())
+    except ProfileError as e:
+        print(f"discover: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    who = _operator()
+    with Inventory(home / "inventory.db") as inv:
+        gate = Gate(
+            discovery_registry(scope, inv, exclusions, SystemProber(), who),
+            scope,
+            audit,
+            killswitch=ks,
+        )
+        res = gate.call(
+            "net_sweep",
+            actor=who,
+            target=args.target,
+            reason=args.reason,
+            ports=args.ports,
+            max_hosts=args.max_hosts,
+            resolve_names=args.resolve_names,
+            allow_unresolved=args.allow_unresolved,
+        )
+    if res.ok:
+        print(res.value)
+        print("next: it-agent discover diff")
+        return EXIT_OK
+    print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+    if res.outcome == "denied":
+        return EXIT_DENIED
+    return EXIT_ERROR if res.code == "SweepRefused" else EXIT_TOOL_ERROR
+
+
+def _discover_read(args: argparse.Namespace, home: Path) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        with Inventory(home / "inventory.db") as inv:
+            latest = inv.latest()
+            if latest is None:
+                print("no sweeps yet: run `it-agent discover sweep <range> --reason ...`")
+                return EXIT_OK
+            profile = store.load()
+            sightings = inv.sightings(latest.id)
+            firsts = {s.ip: inv.first_seen(s.ip) for s in sightings}
+    except (ProfileError, ValueError, sqlite3.Error) as e:
+        print(f"discover: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"sweep {latest.id}: {latest.target} at {latest.ts} by {latest.actor}")
+    if args.discover_cmd == "list":
+        for s in sightings:
+            ports = ",".join(map(str, s.ports)) or "-"
+            name = clean(s.hostname or "-")
+            print(f"{s.ip}\t{s.mac or '-'}\t{name}\tports {ports}\tvia {'+'.join(s.via)}")
+        return EXIT_OK
+    rec = reconcile(profile, sightings, latest.target, latest.ts, Exclusions.from_profile(profile))
+    print(f"{len(rec.matched)} matched the profile")
+    for s in rec.unrecognised:
+        ports = ",".join(map(str, s.ports)) or "none"
+        print(
+            f"NOT IN PROFILE  {s.ip}  mac {s.mac or '-'}  name {clean(s.hostname or '-')}"
+            f"  ports {ports}  first seen {firsts.get(s.ip, '-')}"
+        )
+    for k in rec.not_seen:
+        print(f"NOT SEEN        {k.ip}  ({k.entity})")
+    for s, port in rec.risky:
+        print(f"RISKY SERVICE   {s.ip}  port {port}")
+    return EXIT_OK
+
+
 def _report(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
     store = ProfileStore(args.profile or home / "profile")
     try:
         state = InterviewState.load(home / "interview.json")
-        rep = build_report(store.load(), state)
-    except (ProfileError, ValueError) as e:
+        profile = store.load()
+        extra: list = []
+        inv_path = home / "inventory.db"
+        if inv_path.exists():
+            with Inventory(inv_path) as inv:
+                latest = inv.latest()
+                if latest is not None:
+                    extra = reconcile(
+                        profile,
+                        inv.sightings(latest.id),
+                        latest.target,
+                        latest.ts,
+                        Exclusions.from_profile(profile),
+                    ).findings()
+        rep = build_report(profile, state, extra_risks=extra)
+    except (ProfileError, ValueError, sqlite3.Error) as e:
         print(f"report: {e}", file=sys.stderr)
         return EXIT_ERROR
     audit.append(
@@ -131,6 +223,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--revisit", action="store_true", help="ask again the questions answered '?' before"
     )
     iv.add_argument("--status", action="store_true", help="show completeness and gaps, then exit")
+
+    dp = sub.add_parser("discover", help="read-only network discovery")
+    dsub = dp.add_subparsers(dest="discover_cmd", required=True)
+    sw = dsub.add_parser("sweep", help="sweep a range that is inside the scope")
+    sw.add_argument("target", help="CIDR range, e.g. 192.168.1.0/24")
+    sw.add_argument("--reason", required=True)
+    sw.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    sw.add_argument("--ports", help="comma separated TCP ports (default: a short common list)")
+    sw.add_argument("--max-hosts", type=int, default=512)
+    sw.add_argument("--resolve-names", action="store_true", help="reverse DNS for live hosts")
+    sw.add_argument(
+        "--allow-unresolved",
+        action="store_true",
+        help="sweep even if some off-limits entries could not be mapped to addresses",
+    )
+    for name, text in (("list", "show what the latest sweep saw"), ("diff", "compare to profile")):
+        dd = dsub.add_parser(name, help=text)
+        dd.add_argument("--profile", help="profile directory (default: <home>/profile)")
 
     rp = sub.add_parser("report", help="risk and gaps report from the profile")
     rp.add_argument("--profile", help="profile directory (default: <home>/profile)")
@@ -208,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
             return _interview(args, home, audit)
         if args.cmd == "report":
             return _report(args, home, audit)
+        if args.cmd == "discover" and args.discover_cmd != "sweep":
+            return _discover_read(args, home)
 
         scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
         try:
@@ -224,6 +336,9 @@ def main(argv: list[str] | None = None) -> int:
             ok = scope.allows(args.target)
             print(f"{args.target}: {'in scope' if ok else 'OUT of scope'}")
             return EXIT_OK if ok else EXIT_DENIED
+
+        if args.cmd == "discover":
+            return _discover_sweep(args, home, scope, audit, ks)
 
         # run
         try:
