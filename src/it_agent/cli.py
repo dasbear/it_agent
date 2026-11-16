@@ -17,7 +17,10 @@ from pathlib import Path
 
 from it_agent.audit import AuditLog
 from it_agent.gate import Gate
+from it_agent.interview import Interview, InterviewState
+from it_agent.interview.session import run_session
 from it_agent.killswitch import KillSwitch
+from it_agent.profile import ProfileError, ProfileStore
 from it_agent.scope import ScopeError, load_scope
 from it_agent.tools.builtin import registry
 
@@ -42,6 +45,33 @@ def _parse_kv(items: list[str]) -> dict[str, str]:
             raise argparse.ArgumentTypeError(f"--arg expects key=value, got {item!r}")
         out[key] = value
     return out
+
+
+def _interview(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    state_path = home / "interview.json"
+    try:
+        if args.status:
+            state = (
+                InterviewState.from_json(state_path.read_text()) if state_path.exists() else None
+            )
+            iv = Interview(store.load(), state)
+            known, total = iv.profile.completeness()
+            nxt = iv.next()
+            print(f"profile facts known: {known}/{total}")
+            print(f"gaps (asked, left unknown): {len(iv.gaps())}")
+            print(f"next question: {nxt.text if nxt else 'none: interview complete'}")
+            return EXIT_OK
+        res = run_session(store, state_path, audit, _operator())
+    except (ProfileError, ValueError) as e:
+        print(f"interview: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    print(
+        f"{res.answered} answer(s), {res.saved_commits} save(s)"
+        + (f", profile at {res.commit[:10]}" if res.commit else "")
+        + ("" if res.finished else "; resume with the same command")
+    )
+    return EXIT_OK
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -72,6 +102,10 @@ def build_parser() -> argparse.ArgumentParser:
     asub.add_parser("verify", help="check the hash chain")
     tail = asub.add_parser("tail", help="show recent entries")
     tail.add_argument("-n", type=int, default=10)
+
+    iv = sub.add_parser("interview", help="interview the operator and build the network profile")
+    iv.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    iv.add_argument("--status", action="store_true", help="show completeness and gaps, then exit")
 
     chk = sub.add_parser("scope", help="scope helpers")
     csub = chk.add_subparsers(dest="scope_cmd", required=True)
@@ -140,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"{e.id}\t{e.ts}\t{e.actor}\t{e.action}\ttier{e.tier}\t{e.target}\t{e.result}"
                 )
             return EXIT_OK
+
+        if args.cmd == "interview":
+            return _interview(args, home, audit)
 
         scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
         try:

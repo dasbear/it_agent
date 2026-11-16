@@ -16,8 +16,11 @@ Eventual customer: SMB.
 - **Done when:** a "hello" tool runs through tier check, scope check and audit log. ✅
 
 ## Phase 1 — Questionnaire and profile (2 wks)
-- [ ] Adaptive interview engine (follow-ups driven by earlier answers)
-- [ ] Question banks: sites/WAN, network gear, servers/hypervisors, identity,
+- [x] Adaptive interview engine (follow-ups driven by earlier answers): deterministic,
+      resumable, `it-agent interview`; no model calls yet
+- [ ] Question banks (done: sites, WAN/devices, hosts/services, identity, access, backup,
+      maintenance windows, off-limits, ops tooling; still to add: email, compliance, on-call detail):
+      sites/WAN, network gear, servers/hypervisors, identity,
       email, backup, remote access, compliance, on-call, maintenance windows,
       off-limits systems
 - [x] Versioned network profile (human-readable, diffable): schema, loader, secret lint, git-backed store
