@@ -21,7 +21,8 @@ Eventual customer: SMB.
 - [x] Question banks: sites/WAN, network gear, servers/hypervisors, identity, email,
       backup, remote access, compliance, on-call, maintenance windows, off-limits systems
 - [x] Versioned network profile (human-readable, diffable): schema, loader, secret lint, git-backed store
-- [ ] Risk and gaps report ("backups exist — when was the last restore test?")
+- [x] Risk and gaps report ("backups exist — when was the last restore test?"):
+      `it-agent report [--format json]`; rules in `src/it_agent/report/rules.py`
 - **Done when:** a 20-minute lab interview yields a profile rated ~80% right.
 
 ## Phase 2 — Discovery, read-only (2–3 wks)
