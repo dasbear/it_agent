@@ -28,6 +28,15 @@ CREATE TABLE IF NOT EXISTS sightings (
     PRIMARY KEY (sweep_id, ip)
 );
 CREATE INDEX IF NOT EXISTS sightings_ip ON sightings(ip);
+-- Addresses a sweep did not probe, and why: 'off-limits' or 'scope'.
+-- Drift needs them per address: an address skipped in one sweep is "not
+-- probed", not "vanished" or "new". Sweeps recorded before this table
+-- existed simply have no rows, and read back as "nothing skipped".
+CREATE TABLE IF NOT EXISTS skipped (
+    sweep_id INTEGER NOT NULL REFERENCES sweeps(id),
+    ip TEXT NOT NULL, reason TEXT NOT NULL,
+    PRIMARY KEY (sweep_id, ip)
+);
 """
 
 
@@ -40,6 +49,11 @@ class SweepRecord:
     probed: int
     up: int
     skipped_off_limits: int
+    # The port list this sweep actually probed, and how many addresses it
+    # skipped as out of scope. Drift compares ports only in the intersection
+    # of two sweeps' probed lists, so it needs the lists, not just the counts.
+    ports: tuple[int, ...] = ()
+    skipped_scope: int = 0
 
 
 class Inventory:
@@ -89,6 +103,11 @@ class Inventory:
                     for s in result.sightings
                 ],
             )
+            self._db.executemany(
+                "INSERT INTO skipped (sweep_id, ip, reason) VALUES (?,?,?)",
+                [(sweep_id, ip, "off-limits") for ip in result.skipped_off_limits_ips]
+                + [(sweep_id, ip, "scope") for ip in result.skipped_scope_ips],
+            )
         return sweep_id
 
     def latest(self) -> SweepRecord | None:
@@ -102,14 +121,24 @@ class Inventory:
     @staticmethod
     def _record(row: sqlite3.Row) -> SweepRecord:
         return SweepRecord(
-            row["id"],
-            row["ts"],
-            row["target"],
-            row["actor"],
-            row["probed"],
-            row["up"],
-            row["skipped_off_limits"],
+            id=row["id"],
+            ts=row["ts"],
+            target=row["target"],
+            actor=row["actor"],
+            probed=row["probed"],
+            up=row["up"],
+            skipped_off_limits=row["skipped_off_limits"],
+            ports=tuple(json.loads(row["ports"])),
+            skipped_scope=row["skipped_scope"],
         )
+
+    def skipped(self, sweep_id: int) -> dict[str, str]:
+        """Addresses a sweep did not probe: ip -> 'off-limits' or 'scope'."""
+        rows = self._db.execute(
+            "SELECT ip, reason FROM skipped WHERE sweep_id = ? ORDER BY ip",
+            (sweep_id,),
+        ).fetchall()
+        return {r["ip"]: r["reason"] for r in rows}
 
     def sightings(self, sweep_id: int) -> list[Sighting]:
         rows = self._db.execute(

@@ -49,6 +49,10 @@ class SweepResult:
     skipped_off_limits: int = 0
     ping_available: bool = True
     sightings: list[Sighting] = field(default_factory=list)
+    # The addresses behind the skip counts. The inventory stores them per
+    # sweep so drift can tell "not probed" from "gone".
+    skipped_scope_ips: tuple[str, ...] = ()
+    skipped_off_limits_ips: tuple[str, ...] = ()
 
 
 def parse_ports(text: str | None) -> tuple[int, ...]:
@@ -98,14 +102,20 @@ def sweep(
 
     result = SweepResult(target=str(net), ports=tuple(ports))
     todo: list[str] = []
+    skipped_scope: list[str] = []
+    skipped_off_limits: list[str] = []
     for addr in net.hosts() if net.prefixlen < 31 else net:
         ip = str(addr)
         if not scope.allows(ip):
             result.skipped_scope += 1
+            skipped_scope.append(ip)
         elif exclusions.covers(ip):
             result.skipped_off_limits += 1
+            skipped_off_limits.append(ip)
         else:
             todo.append(ip)
+    result.skipped_scope_ips = tuple(skipped_scope)
+    result.skipped_off_limits_ips = tuple(skipped_off_limits)
     result.probed = len(todo)
 
     def probe(ip: str) -> tuple[str, bool, tuple[int, ...], str | None]:

@@ -17,7 +17,14 @@ import sys
 from pathlib import Path
 
 from it_agent.audit import AuditLog
-from it_agent.discovery import Exclusions, Inventory, drift_between, latest_drift, reconcile
+from it_agent.discovery import (
+    Exclusions,
+    Inventory,
+    drift_between,
+    drift_findings_for_report,
+    latest_drift,
+    reconcile,
+)
 from it_agent.discovery.probe import SystemProber
 from it_agent.discovery.tools import discovery_registry
 from it_agent.gate import Gate
@@ -182,12 +189,28 @@ def _discover_drift(args: argparse.Namespace, home: Path) -> int:
     except (ProfileError, ValueError, sqlite3.Error) as e:
         print(f"discover: {e}", file=sys.stderr)
         return EXIT_ERROR
-    print(
+    summary = (
         f"drift sweep {drift.old_id} ({drift.old_ts}) -> sweep {drift.new_id} "
         f"({drift.new_ts}) of {drift.target}: {len(drift.new_devices)} new, "
         f"{len(drift.vanished)} vanished, {len(drift.port_changes)} host(s) changed ports"
     )
-    if drift.is_empty():
+    if drift.possibly_vanished:
+        summary += f", {len(drift.possibly_vanished)} possibly vanished"
+    if drift.returned:
+        summary += f", {len(drift.returned)} returned"
+    if drift.moved:
+        summary += f", {len(drift.moved)} moved"
+    if drift.mac_changes:
+        summary += f", {len(drift.mac_changes)} MAC changed"
+    print(summary)
+    if drift.uncompared_ports:
+        print(
+            "note: ports "
+            + ",".join(map(str, drift.uncompared_ports))
+            + " were probed in only one sweep and are not compared; "
+            "run both sweeps with the same --ports to compare them"
+        )
+    if drift.is_empty() and not drift.not_probed:
         print("no drift: the latest sweep matches the previous one")
         return EXIT_OK
     for s in drift.new_devices:
@@ -202,11 +225,27 @@ def _discover_drift(args: argparse.Namespace, home: Path) -> int:
             f"VANISHED    {s.ip}  mac {s.mac or '-'}  name {clean(s.hostname or '-')}"
             f"  ports {ports}"
         )
+    for s in drift.possibly_vanished:
+        print(
+            f"POSSIBLY VANISHED  {s.ip}  mac {s.mac or '-'}  "
+            f"name {clean(s.hostname or '-')}  (missed only the latest sweep)"
+        )
+    for s in drift.returned:
+        print(
+            f"RETURNED    {s.ip}  mac {s.mac or '-'}  name {clean(s.hostname or '-')}"
+            "  (seen before, missed a sweep)"
+        )
+    for m in drift.moved:
+        print(f"MOVED       {clean(m.mac)}  {m.old_ip} -> {m.new_ip}")
+    for c in drift.mac_changes:
+        print(f"MAC CHANGED {c.ip}  {clean(c.old_mac)} -> {clean(c.new_mac)}")
     for c in drift.port_changes:
         if c.opened:
             print(f"PORT OPENED {c.ip}  ports {','.join(map(str, c.opened))}")
         if c.closed:
             print(f"PORT CLOSED {c.ip}  ports {','.join(map(str, c.closed))}")
+    for ip in drift.not_probed:
+        print(f"NOT PROBED  {ip}  skipped in one sweep (off-limits or out of scope)")
     for conflict in drift.conflicts(profile):
         print(f"PROFILE CONFLICT  {clean(conflict)}")
     return EXIT_OK
@@ -223,16 +262,19 @@ def _report(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
             with Inventory(inv_path) as inv:
                 latest = inv.latest()
                 if latest is not None:
-                    extra = reconcile(
+                    rec_findings = reconcile(
                         profile,
                         inv.sightings(latest.id),
                         latest.target,
                         latest.ts,
                         Exclusions.from_profile(profile),
                     ).findings()
+                    extra = rec_findings
                     drift = latest_drift(inv)
                     if drift is not None:
-                        extra = extra + drift.findings(profile)
+                        # Drift findings fully covered by reconcile add nothing
+                        # to the report; only the change-over-time ones stay.
+                        extra = extra + drift_findings_for_report(drift, profile, rec_findings)
         rep = build_report(profile, state, extra_risks=extra)
     except (ProfileError, ValueError, sqlite3.Error) as e:
         print(f"report: {e}", file=sys.stderr)

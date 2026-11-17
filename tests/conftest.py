@@ -1,0 +1,68 @@
+"""Shared discovery test helpers.
+
+``FakeNet``, the profile/scope builders, and the inventory helpers live
+here so no test module imports helpers from another test module.
+"""
+
+from it_agent.discovery.sweep import SweepResult
+from it_agent.profile import Profile
+from it_agent.scope import parse_scope
+
+OK = {"source": "interview", "confidence": "stated"}
+
+NET = "192.168.1.0/29"  # .1-.6 usable
+
+
+def f(v):
+    return {"value": v, **OK}
+
+
+def scope(*nets):
+    return parse_scope({"version": 1, "networks": list(nets)})
+
+
+def profile_with(**kw):
+    return Profile.model_validate(kw)
+
+
+def result_of(target, *sightings, ports=(22,)):
+    return SweepResult(target=target, ports=ports, probed=6, sightings=list(sightings))
+
+
+class FakeNet:
+    """A scripted network. Records every probe so tests can prove what was NOT touched."""
+
+    def __init__(self, hosts=None, arp_only=(), names=None):
+        self.hosts = hosts or {}  # ip -> {"ping": bool, "ports": set}
+        self.arp_only = set(arp_only)
+        self.names = names or {}
+        self.pinged: list[str] = []
+        self.tcp: list[tuple[str, int]] = []
+        self.resolved: list[str] = []
+        self.ping_available = True
+
+    def ping(self, ip):
+        self.pinged.append(ip)
+        return self.hosts.get(ip, {}).get("ping", False)
+
+    def tcp_open(self, ip, port):
+        self.tcp.append((ip, port))
+        return port in self.hosts.get(ip, {}).get("ports", set())
+
+    def neighbors(self):
+        # MACs are derived from the IP, so a device keeps its MAC when the
+        # host set changes. (Index-based MACs renumbered on every change,
+        # which made drift see a move every time a host appeared or left.)
+        macs = {ip: f"aa:bb:cc:00:00:{int(ip.split('.')[-1]):02x}" for ip in self.hosts}
+        macs.update({ip: "de:ad:be:ef:00:01" for ip in self.arp_only})
+        return macs if self.hosts or self.arp_only else {}
+
+    def reverse_dns(self, ip):
+        self.resolved.append(ip)
+        return self.names.get(ip)
+
+    def probed_ips(self):
+        return {ip for ip in self.pinged} | {ip for ip, _ in self.tcp}
+
+
+__all__ = ["NET", "OK", "FakeNet", "f", "profile_with", "result_of", "scope"]

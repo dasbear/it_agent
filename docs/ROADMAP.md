@@ -36,6 +36,13 @@ Eventual customer: SMB.
 - [x] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile
       (`discover drift [--from N --to M]`, merged into `report`). Conflicts are surfaced as
       findings, not auto-edits: the profile file is never changed by drift.
+      False drift guarded against: ports compared only in the intersection of
+      the probed lists, skipped addresses reported as not probed, `--from/--to`
+      must cover the same range in order, MAC changes and moves detected,
+      vanished only after 2 consecutive misses (1 miss is "possibly vanished",
+      a return after a miss is "returned"), conflicts limited to what the
+      profile asserts (addresses, not ports), and report findings de-duplicated
+      against reconcile.
 - **Done when:** it finds a device/service the operator forgot about.
 
 ## Phase 3 — Monitoring and reporting (2 wks)

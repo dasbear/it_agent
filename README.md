@@ -43,6 +43,31 @@ uv run it-agent discover diff        # what the sweep found vs what the profile 
 uv run it-agent discover drift       # what changed since the previous sweep of the same range
 ```
 
+## Drift: what counts as a change
+
+`discover drift` compares stored sweeps only — no new probes — and guards
+against false drift:
+
+- **Ports** are compared only in the intersection of the two sweeps' probed
+  lists. Run both sweeps with the same `--ports` to compare all of them;
+  ports probed in only one sweep are listed as not compared.
+- **Skipped addresses** (off-limits or out of scope in one sweep) are
+  reported as not probed, never as new or vanished.
+- **`--from N --to M`** requires both sweeps to cover the same range and
+  `N < M`; anything else is refused with an error.
+- **MACs** are tracked: a changed MAC at one IP is a finding, and the same
+  MAC at a new IP is a moved device, not a vanished plus a new one. A host
+  that changes both IP and MAC cannot be recognised, and is reported as one
+  vanished plus one new device.
+- **Flapping:** a device counts as vanished only after missing 2 consecutive
+  sweeps; missing just the latest sweep is "possibly vanished". A device
+  that was seen before, missed a sweep, and is back is "returned", not new.
+- **Profile conflicts** cover only what the profile asserts (addresses):
+  a listed device confirmed vanished. Port changes are not conflicts — the
+  profile records no ports — and new devices are reconcile's finding. In
+  `report`, drift findings already covered by reconcile are dropped, so
+  each change is reported once.
+
 ## Development
 
 ```bash

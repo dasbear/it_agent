@@ -1,6 +1,14 @@
 """Read-only network discovery: sweep, inventory, reconcile against the profile."""
 
-from it_agent.discovery.drift import Drift, PortChange, drift_between, latest_drift
+from it_agent.discovery.drift import (
+    Drift,
+    MacChange,
+    MovedDevice,
+    PortChange,
+    drift_between,
+    drift_findings_for_report,
+    latest_drift,
+)
 from it_agent.discovery.exclusions import Exclusions
 from it_agent.discovery.inventory import Inventory
 from it_agent.discovery.reconcile import Reconciliation, reconcile
@@ -10,12 +18,15 @@ __all__ = [
     "Drift",
     "Exclusions",
     "Inventory",
+    "MacChange",
+    "MovedDevice",
     "PortChange",
     "Reconciliation",
     "Sighting",
     "SweepRefused",
     "SweepResult",
     "drift_between",
+    "drift_findings_for_report",
     "latest_drift",
     "reconcile",
     "sweep",

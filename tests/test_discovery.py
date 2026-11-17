@@ -3,6 +3,7 @@ import subprocess
 
 import pytest
 
+from conftest import NET, FakeNet, f, profile_with, result_of, scope
 from it_agent.discovery import (
     Exclusions,
     Inventory,
@@ -14,50 +15,6 @@ from it_agent.discovery import (
 from it_agent.discovery.probe import SystemProber, clean_name, parse_neigh
 from it_agent.discovery.sweep import DEFAULT_PORTS, parse_ports
 from it_agent.profile import Profile
-from it_agent.scope import parse_scope
-
-OK = {"source": "interview", "confidence": "stated"}
-
-
-def f(v):
-    return {"value": v, **OK}
-
-
-def scope(*nets):
-    return parse_scope({"version": 1, "networks": list(nets)})
-
-
-class FakeNet:
-    """A scripted network. Records every probe so tests can prove what was NOT touched."""
-
-    def __init__(self, hosts=None, arp_only=(), names=None):
-        self.hosts = hosts or {}  # ip -> {"ping": bool, "ports": set}
-        self.arp_only = set(arp_only)
-        self.names = names or {}
-        self.pinged: list[str] = []
-        self.tcp: list[tuple[str, int]] = []
-        self.resolved: list[str] = []
-        self.ping_available = True
-
-    def ping(self, ip):
-        self.pinged.append(ip)
-        return self.hosts.get(ip, {}).get("ping", False)
-
-    def tcp_open(self, ip, port):
-        self.tcp.append((ip, port))
-        return port in self.hosts.get(ip, {}).get("ports", set())
-
-    def neighbors(self):
-        macs = {ip: f"aa:bb:cc:00:00:{i:02x}" for i, ip in enumerate(sorted(self.hosts), 1)}
-        macs.update({ip: "de:ad:be:ef:00:01" for ip in self.arp_only})
-        return macs if self.hosts or self.arp_only else {}
-
-    def reverse_dns(self, ip):
-        self.resolved.append(ip)
-        return self.names.get(ip)
-
-    def probed_ips(self):
-        return {ip for ip in self.pinged} | {ip for ip, _ in self.tcp}
 
 
 # --- probe parsing ---------------------------------------------------------------
@@ -130,10 +87,6 @@ def test_real_sweep_of_loopback_finds_the_listener():
 
 
 # --- exclusions ----------------------------------------------------------------------
-def profile_with(**kw):
-    return Profile.model_validate(kw)
-
-
 def test_exclusions_resolve_ips_cidrs_and_host_names():
     p = profile_with(
         systems={"hosts": [{"id": "nas", "address": f("192.168.1.20")}, {"id": "noaddr"}]},
@@ -169,9 +122,6 @@ def test_unmappable_off_limits_entries_are_reported_not_ignored():
 
 
 # --- sweep -----------------------------------------------------------------------------
-NET = "192.168.1.0/29"  # .1-.6 usable
-
-
 def run(fake, **kw):
     return sweep(
         NET, kw.pop("scope", scope("192.168.1.0/24")), kw.pop("ex", Exclusions()), fake, **kw
@@ -266,12 +216,6 @@ def test_ports_parsing():
 
 
 # --- inventory ----------------------------------------------------------------------------
-def result_of(target, *sightings):
-    from it_agent.discovery.sweep import SweepResult
-
-    return SweepResult(target=target, ports=(22,), probed=6, sightings=list(sightings))
-
-
 def test_inventory_records_sweeps_and_first_seen(tmp_path):
     with Inventory(tmp_path / "inv.db") as inv:
         assert inv.latest() is None
@@ -286,6 +230,47 @@ def test_inventory_records_sweeps_and_first_seen(tmp_path):
         assert (s.mac, s.hostname, s.ports, s.via) == ("aa:aa:aa:aa:aa:01", "gw", (22,), ("ping",))
         assert inv.first_seen("192.168.1.1") is not None
         assert inv.first_seen("192.168.1.99") is None
+
+
+def test_sweep_records_which_addresses_it_skipped():
+    import ipaddress
+
+    ex = Exclusions(
+        (ipaddress.ip_network("192.168.1.2/32"), ipaddress.ip_network("192.168.1.4/31"))
+    )
+    fake = FakeNet({"192.168.1.2": {"ping": True}, "192.168.1.4": {"ping": True}})
+    r = run(fake, ex=ex)
+    assert r.skipped_off_limits_ips == ("192.168.1.2", "192.168.1.4", "192.168.1.5")
+    assert r.skipped_scope_ips == ()
+    fake = FakeNet()
+    r = sweep(NET, scope("192.168.1.0/30"), Exclusions(), fake)  # scope covers only .0-.3
+    assert r.skipped_scope_ips == ("192.168.1.4", "192.168.1.5", "192.168.1.6")
+    assert r.skipped_off_limits_ips == ()
+
+
+def test_inventory_stores_probed_ports_and_skipped_sets(tmp_path):
+    from it_agent.discovery.sweep import SweepResult
+
+    with Inventory(tmp_path / "inv.db") as inv:
+        sid = inv.record(
+            SweepResult(
+                target=NET,
+                ports=(22, 80),
+                probed=4,
+                sightings=[Sighting("192.168.1.1", None, None, (22,), ("ping",))],
+                skipped_off_limits=1,
+                skipped_scope=1,
+                skipped_off_limits_ips=("192.168.1.5",),
+                skipped_scope_ips=("192.168.1.6",),
+            ),
+            "t",
+        )
+        rec = inv.sweeps()[0]
+        assert rec.ports == (22, 80) and rec.skipped_scope == 1
+        assert inv.skipped(sid) == {
+            "192.168.1.5": "off-limits",
+            "192.168.1.6": "scope",
+        }
 
 
 def test_inventory_stores_hostile_values_as_data(tmp_path):

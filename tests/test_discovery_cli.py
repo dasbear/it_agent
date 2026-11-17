@@ -2,9 +2,9 @@ import json
 
 import pytest
 
+from conftest import FakeNet, f
 from it_agent.cli import main
 from it_agent.profile import Profile, ProfileStore
-from test_discovery import FakeNet, f
 
 SCOPE_YAML = "version: 1\nname: t\nnetworks:\n  - 192.168.1.0/24\n"
 RANGE = "192.168.1.0/29"
@@ -184,10 +184,38 @@ def test_drift_after_two_sweeps(home, net, capsys):
     capsys.readouterr()
     assert main(["discover", "drift"]) == 0
     out = capsys.readouterr().out
-    assert "1 new, 1 vanished, 1 host(s) changed ports" in out
+    # .5 missed only one sweep so far: possibly vanished, not vanished.
+    assert "1 new, 0 vanished, 1 host(s) changed ports, 1 possibly vanished" in out
     assert "NEW         192.168.1.3" in out
-    assert "VANISHED    192.168.1.5" in out
+    assert "POSSIBLY VANISHED  192.168.1.5" in out
+    assert "VANISHED    192.168.1.5" not in out
     assert "PORT OPENED 192.168.1.1  ports 8080" in out
+
+
+def test_drift_after_three_sweeps_confirms_vanished(home, net, capsys):
+    main(sweep_args())
+    _second_sweep_with_changes(net)
+    main(sweep_args())
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    out = capsys.readouterr().out
+    assert "VANISHED    192.168.1.5" in out
+    assert "POSSIBLY VANISHED  192.168.1.5" not in out
+
+
+def test_drift_returned_device_is_not_new(home, net, capsys):
+    main(sweep_args())
+    _second_sweep_with_changes(net)
+    main(sweep_args())
+    net.hosts["192.168.1.5"] = {"ping": True, "ports": {23}}
+    del net.hosts["192.168.1.3"]
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    out = capsys.readouterr().out
+    assert "RETURNED    192.168.1.5" in out
+    assert "NEW         192.168.1.5" not in out
 
 
 def test_drift_named_sweeps_and_unknown_sweep(home, net, capsys):
@@ -214,7 +242,12 @@ def test_drift_with_no_changes(home, net, capsys):
 def test_drift_profile_conflicts_are_shown_not_applied(home, net, capsys):
     save_profile(
         home,
-        systems={"hosts": [{"id": "pve1", "address": f("192.168.1.2")}]},
+        systems={
+            "hosts": [
+                {"id": "pve1", "address": f("192.168.1.2")},
+                {"id": "oldcam", "address": f("192.168.1.5")},
+            ]
+        },
         network={"devices": [{"id": "fw", "address": f("192.168.1.1")}]},
     )
     main(sweep_args())
@@ -223,8 +256,18 @@ def test_drift_profile_conflicts_are_shown_not_applied(home, net, capsys):
     capsys.readouterr()
     assert main(["discover", "drift"]) == 0
     out = capsys.readouterr().out
-    assert "PROFILE CONFLICT  192.168.1.3 appeared but is not listed in the profile" in out
-    assert "PROFILE CONFLICT  192.168.1.1 (device fw) changed ports: opened 8080" in out
+    # After two sweeps .5 is only possibly vanished: no conflict yet.
+    assert "PROFILE CONFLICT" not in out
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "PROFILE CONFLICT  192.168.1.5 (host oldcam) vanished but is still listed in "
+        "the profile" in out
+    )
+    # A port change on a listed host is not a conflict: the profile has no ports.
+    assert "changed ports:" not in out
 
 
 def test_report_includes_drift_findings_after_two_sweeps(home, net, capsys):
@@ -234,4 +277,73 @@ def test_report_includes_drift_findings_after_two_sweeps(home, net, capsys):
     capsys.readouterr()
     assert main(["report", "--format", "json"]) == 0
     rules = {r["rule"] for r in json.loads(capsys.readouterr().out)["risks"]}
-    assert {"drift.new-device", "drift.vanished-device", "drift.port-opened"} <= rules
+    # Only the change-over-time findings stay: the new device is already
+    # reconcile's unrecognised finding, and there is no profile-conflict
+    # finding in reports.
+    assert {"drift.possibly-vanished", "drift.port-opened"} <= rules
+    assert "drift.new-device" not in rules
+    assert "drift.profile-conflict" not in rules
+
+
+def test_report_keeps_drift_new_device_when_profile_lists_it(home, net, capsys):
+    save_profile(
+        home,
+        systems={
+            "hosts": [
+                {"id": "pve1", "address": f("192.168.1.2")},
+                {"id": "cam", "address": f("192.168.1.3")},
+            ]
+        },
+    )
+    main(sweep_args())
+    _second_sweep_with_changes(net)
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["report", "--format", "json"]) == 0
+    rules = {r["rule"] for r in json.loads(capsys.readouterr().out)["risks"]}
+    assert "drift.new-device" in rules
+
+
+def test_drift_rejects_cross_target_and_reversed_sweeps(home, net, capsys):
+    main(sweep_args())
+    _second_sweep_with_changes(net)
+    main(sweep_args())
+    main(sweep_args(target="192.168.1.128/29"))
+    capsys.readouterr()
+    assert main(["discover", "drift", "--from", "1", "--to", "3"]) == 1
+    assert "different ranges" in capsys.readouterr().err
+    assert main(["discover", "drift", "--from", "2", "--to", "1"]) == 1
+    assert "must be earlier" in capsys.readouterr().err
+    assert main(["discover", "drift", "--from", "1", "--to", "1"]) == 1
+    assert "must be earlier" in capsys.readouterr().err
+
+
+def test_drift_with_different_port_lists_has_no_fake_port_changes(home, net, capsys):
+    main(sweep_args("--ports", "22,80"))
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    out = capsys.readouterr().out
+    assert "not compared" in out
+    assert "PORT OPENED" not in out
+    assert "no drift" in out
+
+
+def test_drift_with_exclusion_change_reports_not_probed(home, net, capsys):
+    save_profile(
+        home,
+        systems={"hosts": [{"id": "nas", "address": f("192.168.1.2")}]},
+    )
+    main(sweep_args())
+    save_profile(
+        home,
+        systems={"hosts": [{"id": "nas", "address": f("192.168.1.2")}]},
+        ops={"off_limits": [{"id": "n", "target": f("nas")}]},
+    )
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    out = capsys.readouterr().out
+    assert "NOT PROBED  192.168.1.2" in out
+    assert "VANISHED    192.168.1.2" not in out
+    assert "POSSIBLY VANISHED  192.168.1.2" not in out
