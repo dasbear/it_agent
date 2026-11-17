@@ -40,6 +40,7 @@ uv run it-agent interview --status   # completeness, gaps, next question
 uv run it-agent report               # risks and gaps from the profile (--format json)
 uv run it-agent discover sweep 192.168.1.0/24 --reason "weekly inventory"   # needs scope.yaml
 uv run it-agent discover diff        # what the sweep found vs what the profile says
+uv run it-agent discover drift       # what changed since the previous sweep of the same range
 ```
 
 ## Development

@@ -33,7 +33,9 @@ Eventual customer: SMB.
       reverse proxy
 - [x] Asset inventory (SQLite) and reconcile against profile: unlisted devices, listed-but-silent
       systems, risky services (`discover list|diff`, and merged into `report`)
-- [ ] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile
+- [x] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile
+      (`discover drift [--from N --to M]`, merged into `report`). Conflicts are surfaced as
+      findings, not auto-edits: the profile file is never changed by drift.
 - **Done when:** it finds a device/service the operator forgot about.
 
 ## Phase 3 — Monitoring and reporting (2 wks)

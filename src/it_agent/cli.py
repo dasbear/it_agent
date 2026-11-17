@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 from it_agent.audit import AuditLog
-from it_agent.discovery import Exclusions, Inventory, reconcile
+from it_agent.discovery import Exclusions, Inventory, drift_between, latest_drift, reconcile
 from it_agent.discovery.probe import SystemProber
 from it_agent.discovery.tools import discovery_registry
 from it_agent.gate import Gate
@@ -153,6 +153,65 @@ def _discover_read(args: argparse.Namespace, home: Path) -> int:
     return EXIT_OK
 
 
+def _discover_drift(args: argparse.Namespace, home: Path) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        with Inventory(home / "inventory.db") as inv:
+            if args.from_id is not None or args.to_id is not None:
+                if args.from_id is None or args.to_id is None:
+                    print("discover drift: --from and --to go together", file=sys.stderr)
+                    return EXIT_ERROR
+                try:
+                    drift = drift_between(inv, args.from_id, args.to_id)
+                except ValueError as e:
+                    print(f"discover: {e}", file=sys.stderr)
+                    return EXIT_ERROR
+            else:
+                drift = latest_drift(inv)
+                if drift is None:
+                    latest = inv.latest()
+                    if latest is None:
+                        print("no sweeps yet: run `it-agent discover sweep <range> --reason ...`")
+                    else:
+                        print(
+                            f"only one sweep of {latest.target} so far (sweep {latest.id}); "
+                            "run another sweep of the same range to compare"
+                        )
+                    return EXIT_OK
+            profile = store.load()
+    except (ProfileError, ValueError, sqlite3.Error) as e:
+        print(f"discover: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    print(
+        f"drift sweep {drift.old_id} ({drift.old_ts}) -> sweep {drift.new_id} "
+        f"({drift.new_ts}) of {drift.target}: {len(drift.new_devices)} new, "
+        f"{len(drift.vanished)} vanished, {len(drift.port_changes)} host(s) changed ports"
+    )
+    if drift.is_empty():
+        print("no drift: the latest sweep matches the previous one")
+        return EXIT_OK
+    for s in drift.new_devices:
+        ports = ",".join(map(str, s.ports)) or "none"
+        print(
+            f"NEW         {s.ip}  mac {s.mac or '-'}  name {clean(s.hostname or '-')}"
+            f"  ports {ports}"
+        )
+    for s in drift.vanished:
+        ports = ",".join(map(str, s.ports)) or "none"
+        print(
+            f"VANISHED    {s.ip}  mac {s.mac or '-'}  name {clean(s.hostname or '-')}"
+            f"  ports {ports}"
+        )
+    for c in drift.port_changes:
+        if c.opened:
+            print(f"PORT OPENED {c.ip}  ports {','.join(map(str, c.opened))}")
+        if c.closed:
+            print(f"PORT CLOSED {c.ip}  ports {','.join(map(str, c.closed))}")
+    for conflict in drift.conflicts(profile):
+        print(f"PROFILE CONFLICT  {clean(conflict)}")
+    return EXIT_OK
+
+
 def _report(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
     store = ProfileStore(args.profile or home / "profile")
     try:
@@ -171,6 +230,9 @@ def _report(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
                         latest.ts,
                         Exclusions.from_profile(profile),
                     ).findings()
+                    drift = latest_drift(inv)
+                    if drift is not None:
+                        extra = extra + drift.findings(profile)
         rep = build_report(profile, state, extra_risks=extra)
     except (ProfileError, ValueError, sqlite3.Error) as e:
         print(f"report: {e}", file=sys.stderr)
@@ -241,6 +303,10 @@ def build_parser() -> argparse.ArgumentParser:
     for name, text in (("list", "show what the latest sweep saw"), ("diff", "compare to profile")):
         dd = dsub.add_parser(name, help=text)
         dd.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    dr = dsub.add_parser("drift", help="what changed since the previous sweep of the same range")
+    dr.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    dr.add_argument("--from", dest="from_id", type=int, help="earlier sweep id (with --to)")
+    dr.add_argument("--to", dest="to_id", type=int, help="later sweep id (with --from)")
 
     rp = sub.add_parser("report", help="risk and gaps report from the profile")
     rp.add_argument("--profile", help="profile directory (default: <home>/profile)")
@@ -318,6 +384,8 @@ def main(argv: list[str] | None = None) -> int:
             return _interview(args, home, audit)
         if args.cmd == "report":
             return _report(args, home, audit)
+        if args.cmd == "discover" and args.discover_cmd == "drift":
+            return _discover_drift(args, home)
         if args.cmd == "discover" and args.discover_cmd != "sweep":
             return _discover_read(args, home)
 

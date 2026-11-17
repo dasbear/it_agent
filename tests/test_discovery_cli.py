@@ -156,3 +156,82 @@ def test_corrupt_inventory_is_an_error_not_a_crash(home, capsys):
     (home / "inventory.db").write_text("not a database")
     assert main(["report"]) == 1
     assert main(["discover", "list"]) == 1
+
+
+def test_drift_before_any_sweep(home, capsys):
+    assert main(["discover", "drift"]) == 0
+    assert "no sweeps yet" in capsys.readouterr().out
+
+
+def test_drift_after_one_sweep_needs_another(home, net, capsys):
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    assert "only one sweep" in capsys.readouterr().out
+
+
+def _second_sweep_with_changes(net):
+    # .1 gains a port, .5 vanishes, .3 appears.
+    net.hosts["192.168.1.1"]["ports"] = {22, 443, 8080}
+    del net.hosts["192.168.1.5"]
+    net.hosts["192.168.1.3"] = {"ping": True, "ports": {80}}
+
+
+def test_drift_after_two_sweeps(home, net, capsys):
+    main(sweep_args())
+    _second_sweep_with_changes(net)
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    out = capsys.readouterr().out
+    assert "1 new, 1 vanished, 1 host(s) changed ports" in out
+    assert "NEW         192.168.1.3" in out
+    assert "VANISHED    192.168.1.5" in out
+    assert "PORT OPENED 192.168.1.1  ports 8080" in out
+
+
+def test_drift_named_sweeps_and_unknown_sweep(home, net, capsys):
+    main(sweep_args())
+    _second_sweep_with_changes(net)
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift", "--from", "1", "--to", "2"]) == 0
+    assert "drift sweep 1" in capsys.readouterr().out
+    assert main(["discover", "drift", "--from", "1", "--to", "99"]) == 1
+    assert "no sweep 99" in capsys.readouterr().err
+    assert main(["discover", "drift", "--from", "1"]) == 1
+    assert "--from and --to go together" in capsys.readouterr().err
+
+
+def test_drift_with_no_changes(home, net, capsys):
+    main(sweep_args())
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    assert "no drift" in capsys.readouterr().out
+
+
+def test_drift_profile_conflicts_are_shown_not_applied(home, net, capsys):
+    save_profile(
+        home,
+        systems={"hosts": [{"id": "pve1", "address": f("192.168.1.2")}]},
+        network={"devices": [{"id": "fw", "address": f("192.168.1.1")}]},
+    )
+    main(sweep_args())
+    _second_sweep_with_changes(net)
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["discover", "drift"]) == 0
+    out = capsys.readouterr().out
+    assert "PROFILE CONFLICT  192.168.1.3 appeared but is not listed in the profile" in out
+    assert "PROFILE CONFLICT  192.168.1.1 (device fw) changed ports: opened 8080" in out
+
+
+def test_report_includes_drift_findings_after_two_sweeps(home, net, capsys):
+    main(sweep_args())
+    _second_sweep_with_changes(net)
+    main(sweep_args())
+    capsys.readouterr()
+    assert main(["report", "--format", "json"]) == 0
+    rules = {r["rule"] for r in json.loads(capsys.readouterr().out)["risks"]}
+    assert {"drift.new-device", "drift.vanished-device", "drift.port-opened"} <= rules
