@@ -24,6 +24,13 @@ caller:
   via ``--exclude``, and the parsed results are post-filtered to the
   probed set, so an excluded host that appears in the XML anyway is
   dropped and recorded as skipped, never as a sighting.
+* ``-Pn`` makes nmap's <status> element worthless as a sign of life: it
+  reports every target ``up`` with reason ``user-set``, dead addresses
+  included. The parser therefore demands positive evidence before a
+  host becomes a sighting — a MAC, a port that answered, or a response
+  reason other than ``no-response`` (see ``parse_nmap_xml``). Dead
+  addresses are probed and absent, recorded exactly as the stdlib
+  backend records them: not at all.
 
 The XML is untrusted, network-influenced data. It is parsed with the
 stdlib ElementTree parser only, the input is size-capped, and any
@@ -46,7 +53,7 @@ import ipaddress
 import re
 import subprocess  # noqa: S404 - fixed argument lists only, never a shell
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from it_agent.discovery.exclusions import Exclusions
@@ -141,6 +148,50 @@ def nmap_argv(
     return argv
 
 
+def _port_evidence(ports_el: ET.Element | None) -> bool:
+    """Did anything answer? Positive evidence of life from a <ports> element.
+
+    A TCP port in state ``open`` or ``closed`` means a response came
+    back. A port state carrying any reason other than ``no-response``
+    also means something answered — an ICMP admin-prohibited, say.
+    Collapsed <extraports> entries count the same way. A state with no
+    reason at all is not evidence: the absence of a claim is not a
+    claim, and real nmap output always carries a reason.
+    """
+    if ports_el is None:
+        return False
+    for port in ports_el.findall("port"):
+        # UDP entries are not something this connect scan probed.
+        if port.get("protocol") not in (None, "tcp"):
+            continue
+        state = port.find("state")
+        if state is None:
+            continue
+        if state.get("state") in ("open", "closed"):
+            return True
+        reason = state.get("reason")
+        if reason is not None and reason != "no-response":
+            return True
+    for extra in ports_el.findall("extraports"):
+        if extra.get("state") in ("open", "closed"):
+            return True
+        for reasons in extra.findall("extrareasons"):
+            reason = reasons.get("reason")
+            if reason is not None and reason != "no-response":
+                return True
+    return False
+
+
+@dataclass
+class _HostAcc:
+    """One device accumulated across its (possibly duplicate) host entries."""
+
+    mac: str | None = None
+    hostname: str | None = None
+    open_ports: set[int] = field(default_factory=set)
+    evidence: bool = False
+
+
 def parse_nmap_xml(data: bytes, probed_ports: tuple[int, ...]) -> list[Sighting]:
     """Parse nmap XML output into sightings.
 
@@ -148,9 +199,27 @@ def parse_nmap_xml(data: bytes, probed_ports: tuple[int, ...]) -> list[Sighting]
     unioned, and the first non-empty MAC / hostname wins. Ports nmap
     reports that were not in the probed list are dropped — the document
     is untrusted and cannot widen what a sweep claims to have probed.
-    Hosts whose status is not ``up`` are skipped. An address element of
-    addrtype ``mac`` alone is not a host (there is no IP to record), and
-    a host entry with no address element at all is skipped.
+    An address element of addrtype ``mac`` alone is not a host (there is
+    no IP to record), and a host entry with no address element at all is
+    skipped.
+
+    A host becomes a sighting only on positive evidence of life, never
+    on its <status> element: the fixed argv uses ``-Pn``, so nmap skips
+    host discovery and marks every target ``up`` with reason
+    ``user-set`` whether or not anything answered. (The first live run
+    trusted that status and recorded all 254 addresses of a /24 as
+    sightings, some 200 of them dead.) Evidence is any of: a MAC
+    address for the host (ARP answered), a probed TCP port in state
+    ``open`` or ``closed`` (a response came back), or a port state
+    whose reason is anything other than ``no-response`` (an ICMP
+    admin-prohibited, say) — see ``_port_evidence``. A firewalled host
+    that drops every port still counts when its MAC is present. A host
+    whose only sign is the user-set ``up``, every port
+    ``filtered``/``no-response`` and no MAC was probed and absent,
+    exactly what the stdlib backend records for it: nothing. The
+    <status> element is still honoured as a veto — a host nmap calls
+    ``down`` is skipped — and a missing <status> is neither a veto nor
+    evidence; the decision rests on evidence alone.
     """
     if len(data) > MAX_XML_BYTES:
         raise NmapFailed(f"nmap output is over the {MAX_XML_BYTES} byte limit; sweep not recorded")
@@ -173,7 +242,7 @@ def parse_nmap_xml(data: bytes, probed_ports: tuple[int, ...]) -> list[Sighting]
         raise NmapFailed("nmap output has an unexpected root element; sweep not recorded")
 
     allowed = set(probed_ports)
-    by_ip: dict[str, Sighting] = {}
+    accs: dict[str, _HostAcc] = {}
     for host in root.iter("host"):
         status = host.find("status")
         if status is not None and status.get("state") != "up":
@@ -219,25 +288,28 @@ def parse_nmap_xml(data: bytes, probed_ports: tuple[int, ...]) -> list[Sighting]
                     continue
                 if number in allowed:
                     open_ports.add(number)
-        ports = tuple(sorted(open_ports))
+        acc = accs.setdefault(ip, _HostAcc())
+        if acc.mac is None:
+            acc.mac = mac
+        if acc.hostname is None:
+            acc.hostname = hostname
+        acc.open_ports |= open_ports
+        if mac is not None or _port_evidence(ports_el):
+            acc.evidence = True
+    sightings: list[Sighting] = []
+    for ip, acc in accs.items():
+        if not acc.evidence:
+            # Probed and absent: no sighting, and (unlike a skipped
+            # address) nothing in the skipped set either — the same
+            # accounting the stdlib backend gives a silent address.
+            continue
+        ports = tuple(sorted(acc.open_ports))
         via = ("tcp", "nmap") if ports else ("nmap",)
-        sighting = Sighting(ip, mac, hostname, ports, via)
-        previous = by_ip.get(ip)
-        if previous is None:
-            by_ip[ip] = sighting
-        else:
-            merged_ports = tuple(sorted(set(previous.ports) | set(ports)))
-            by_ip[ip] = Sighting(
-                ip,
-                previous.mac or mac,
-                previous.hostname or hostname,
-                merged_ports,
-                ("tcp", "nmap") if merged_ports else ("nmap",),
-            )
+        sightings.append(Sighting(ip, acc.mac, acc.hostname, ports, via))
     # Addresses of different IP versions are not comparable with each
     # other, so sort by (version, value) rather than by address object.
     return sorted(
-        by_ip.values(),
+        sightings,
         key=lambda s: (ipaddress.ip_address(s.ip).version, int(ipaddress.ip_address(s.ip))),
     )
 

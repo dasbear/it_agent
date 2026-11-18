@@ -19,6 +19,7 @@ from it_agent.discovery.nmap import (
     nmap_timeout,
     parse_nmap_xml,
 )
+from it_agent.discovery.sweep import DEFAULT_PORTS
 from it_agent.discovery.tools import discovery_registry
 from it_agent.gate import Gate
 
@@ -163,15 +164,15 @@ def test_nmap_sweep_produces_the_same_sightings_as_the_model_expects():
     assert r.backend == "nmap" and r.target == NET and r.ports == PORTS
     assert r.probed == 6 and r.skipped_scope == 0 and r.skipped_off_limits == 0
     got = {s.ip: s for s in r.sightings}
-    # .4 is down in the fixture and is not a sighting.
-    assert set(got) == {"192.168.1.1", "192.168.1.2", "192.168.1.3"}
+    # .4 is down in the fixture and is not a sighting; .3 is "up" with its
+    # only port filtered/no-response and no MAC - no evidence of life, so
+    # it is not a sighting either (see the evidence-of-life section).
+    assert set(got) == {"192.168.1.1", "192.168.1.2"}
     assert got["192.168.1.1"].ports == (22, 443)  # port 80 is closed in the XML
     assert got["192.168.1.1"].mac == "aa:bb:cc:dd:ee:01"  # lower-cased
     assert got["192.168.1.1"].hostname == "gw.lan"
     assert got["192.168.1.1"].via == ("tcp", "nmap")
     assert got["192.168.1.2"].ports == (8006,)
-    # Up with no open probed port: still a sighting, like the stdlib ARP case.
-    assert got["192.168.1.3"].ports == () and got["192.168.1.3"].via == ("nmap",)
 
 
 def test_nmap_sweep_is_recorded_with_its_backend_and_ports(tmp_path):
@@ -180,7 +181,7 @@ def test_nmap_sweep_is_recorded_with_its_backend_and_ports(tmp_path):
         sid = inv.record(run_backend(fake), "t")
         rec = inv.sweeps()[0]
         assert rec.id == sid and rec.backend == "nmap" and rec.ports == PORTS
-        assert [s.ip for s in inv.sightings(sid)] == ["192.168.1.1", "192.168.1.2", "192.168.1.3"]
+        assert [s.ip for s in inv.sightings(sid)] == ["192.168.1.1", "192.168.1.2"]
 
 
 def test_pre_backend_sweeps_read_back_as_stdlib(tmp_path):
@@ -251,7 +252,7 @@ def test_unresolved_off_limits_blocks_the_nmap_sweep_too():
 def test_parse_accepts_the_bare_doctype_real_nmap_emits():
     # basic.xml starts with <!DOCTYPE nmaprun>, exactly like real nmap.
     sightings = parse_nmap_xml(nmap_fixture("basic.xml"), PORTS)
-    assert [s.ip for s in sightings] == ["192.168.1.1", "192.168.1.2", "192.168.1.3"]
+    assert [s.ip for s in sightings] == ["192.168.1.1", "192.168.1.2"]
 
 
 def test_parse_rejects_doctype_carrying_a_dtd():
@@ -420,6 +421,66 @@ def test_zero_hosts_is_a_valid_empty_sweep_not_a_failure(tmp_path):
         assert inv.sightings(sid) == []
 
 
+# --- evidence of life: the -Pn phantom hosts ---------------------------------------
+#
+# The fixed argv uses -Pn, so nmap marks every target up with reason
+# "user-set" whether or not anything answered. The first live run trusted
+# that and recorded all 254 addresses of a /24 as sightings. These tests
+# pin the evidence rule, mostly on XML captured from real nmap 7.98
+# output on the home lab (2026-11-18).
+
+
+def test_dead_hosts_from_real_output_are_not_sightings():
+    # Real capture, two dead addresses: up/user-set, every port
+    # filtered/no-response, no MAC. None of that is evidence of life.
+    assert parse_nmap_xml(nmap_fixture("dead_hosts.xml"), DEFAULT_PORTS) == []
+
+
+def test_dead_hosts_are_probed_and_absent_not_skipped(tmp_path):
+    # Same accounting as the stdlib backend for a silent address: probed,
+    # not seen, and NOT in the skipped set (it was never excluded).
+    fake = FakeNmapRunner(nmap_fixture("dead_hosts.xml"))
+    r = run_backend(fake, target="192.168.1.48/28", ports=DEFAULT_PORTS)
+    assert r.probed == 14 and r.sightings == []
+    assert r.skipped_scope == 0 and r.skipped_off_limits == 0
+    with Inventory(tmp_path / "inv.db") as inv:
+        sid = inv.record(r, "t")
+        assert inv.skipped(sid) == {}
+        assert inv.sightings(sid) == []
+
+
+def test_live_host_with_all_ports_closed_is_a_sighting():
+    # Real capture of devbox1 with its one open port removed: closed
+    # ports (conn-refused) are responses, so the host is alive, with no
+    # open ports to report.
+    sightings = parse_nmap_xml(nmap_fixture("live_closed.xml"), DEFAULT_PORTS)
+    assert [(s.ip, s.ports) for s in sightings] == [("192.168.1.21", ())]
+
+
+def test_firewalled_host_with_a_mac_is_a_sighting():
+    # Drops every probed port (filtered/no-response) but answered ARP:
+    # the MAC is evidence, like the stdlib backend's ARP-only sightings.
+    by_ip = {s.ip: s for s in parse_nmap_xml(nmap_fixture("firewalled.xml"), PORTS)}
+    assert by_ip["192.168.1.70"].mac == "aa:bb:cc:dd:ee:70"
+    assert by_ip["192.168.1.70"].ports == ()
+
+
+def test_filtered_ports_with_a_response_reason_are_evidence():
+    # admin-prohibited means an ICMP error came back: something is
+    # there, even with no MAC and no open or closed port.
+    by_ip = {s.ip: s for s in parse_nmap_xml(nmap_fixture("firewalled.xml"), PORTS)}
+    assert by_ip["192.168.1.71"].mac is None and by_ip["192.168.1.71"].ports == ()
+
+
+def test_mixed_live_and_dead_yields_exactly_the_live_set():
+    # Real capture, live/dead/live interleaved (.21, .50, .1).
+    sightings = parse_nmap_xml(nmap_fixture("mixed_live_dead.xml"), DEFAULT_PORTS)
+    assert {s.ip: s.ports for s in sightings} == {
+        "192.168.1.1": (53, 80, 443, 8080, 8443),
+        "192.168.1.21": (22,),
+    }
+
+
 # --- mixed-backend drift -----------------------------------------------------------------
 
 
@@ -445,6 +506,44 @@ def test_mixed_backend_drift_compares_only_intersecting_ports(tmp_path):
         assert d.port_changes == []
         assert set(d.uncompared_ports) == {80, 443, 8080}
         assert [s.ip for s in d.new_devices] == ["192.168.1.2"]
+
+
+def test_mixed_backend_drift_reports_no_phantom_new_devices(tmp_path):
+    from it_agent.discovery import drift_between, sweep
+
+    def dead_host(ip):
+        # The -Pn shape from real output: up/user-set, filtered/no-response.
+        return (
+            f'<host><status state="up" reason="user-set"/>'
+            f'<address addr="{ip}" addrtype="ipv4"/>'
+            f'<ports><port protocol="tcp" portid="22">'
+            f'<state state="filtered" reason="no-response"/></port></ports></host>'
+        )
+
+    with Inventory(tmp_path / "inv.db") as inv:
+        net = FakeNet({"192.168.1.1": {"ping": True, "ports": {22}}})
+        stdlib = sweep(NET, scope("192.168.1.0/24"), Exclusions(), net, ports=(22, 80))
+        a = inv.record(stdlib, "t")
+        live = (
+            '<host><status state="up" reason="user-set"/>'
+            '<address addr="192.168.1.1" addrtype="ipv4"/>'
+            '<address addr="aa:bb:cc:00:00:01" addrtype="mac"/>'
+            '<ports><port protocol="tcp" portid="22">'
+            '<state state="open" reason="syn-ack"/></port></ports></host>'
+        )
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE nmaprun>\n'
+            '<nmaprun scanner="nmap" version="7.98">'
+            + live
+            + dead_host("192.168.1.2")
+            + dead_host("192.168.1.3")
+            + "</nmaprun>"
+        ).encode()
+        nmap = run_backend(FakeNmapRunner(xml), ports=(22, 80))
+        b = inv.record(nmap, "t")
+        d = drift_between(inv, a, b)
+        # .2 and .3 were probed and absent in both sweeps: no phantom NEW.
+        assert d.new_devices == [] and d.vanished == []
 
 
 # --- gate and CLI -------------------------------------------------------------------------

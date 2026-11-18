@@ -44,7 +44,7 @@ def recorded_backend(home):
 def test_cli_nmap_sweep_runs_through_the_gate(home, fake_nmap, capsys):
     assert main(sweep_args("--backend", "nmap")) == 0
     out = capsys.readouterr().out
-    assert "3 up of 6 probed" in out
+    assert "2 up of 6 probed" in out
     assert recorded_backend(home) == "nmap"
     (argv,) = [c["argv"] for c in fake_nmap.calls]
     assert argv[0] == "nmap" and "-sT" in argv

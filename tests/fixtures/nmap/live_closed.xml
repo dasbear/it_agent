@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<!-- Real nmap 7.98 output, home lab 2026-11-18: devbox1 itself with the one open port removed and the closed list trimmed - a live host whose probed ports are all closed (conn-refused). -->
+<nmaprun scanner="nmap" args="nmap -sT -Pn -T3 --max-retries 1 -oX -" start="1795022428" version="7.98" xmloutputversion="1.05">
+<host starttime="1795022429" endtime="1795022429"><status state="up" reason="user-set" reason_ttl="0" />
+<address addr="192.168.1.21" addrtype="ipv4" />
+<hostnames>
+<hostname name="devbox1.local" type="PTR" />
+</hostnames>
+<ports><port protocol="tcp" portid="21"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ftp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="23"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="telnet" method="table" conf="3" /></port>
+<port protocol="tcp" portid="25"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="smtp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="53"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="domain" method="table" conf="3" /></port>
+<port protocol="tcp" portid="80"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="http" method="table" conf="3" /></port>
+</ports>
+<times srtt="193" rttvar="162" to="100000" />
+</host></nmaprun>
