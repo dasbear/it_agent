@@ -481,6 +481,97 @@ def test_mixed_live_and_dead_yields_exactly_the_live_set():
     }
 
 
+def test_dead_hosts_with_host_unreach_from_real_output_are_not_sightings():
+    # Real capture, two dead addresses (.3, .5): up/user-set, most ports
+    # filtered/no-response but several filtered/host-unreach. host-unreach
+    # here is the scanner kernel reporting its own ARP failure (connect()
+    # -> EHOSTUNREACH once the neighbour entry is FAILED); the target sent
+    # nothing. The round-1 rule ("any reason but no-response") counted
+    # these alive — this is the shape that polluted live sweep 3.
+    assert parse_nmap_xml(nmap_fixture("dead_host_unreach.xml"), DEFAULT_PORTS) == []
+
+
+def test_dead_host_with_only_host_unreach_is_not_a_sighting():
+    # Real capture, one dead address (.6) scanned with its ARP entry
+    # primed FAILED: every probed port filtered/host-unreach, not one
+    # no-response. Still no evidence of life.
+    sightings = parse_nmap_xml(nmap_fixture("dead_host_unreach_only.xml"), (22, 80, 443))
+    assert sightings == []
+
+
+def test_dead_host_unreach_hosts_are_probed_and_absent_not_skipped(tmp_path):
+    # Same stdlib accounting as the no-response dead hosts: probed, not
+    # seen, and NOT in the skipped set.
+    fake = FakeNmapRunner(nmap_fixture("dead_host_unreach.xml"))
+    r = run_backend(fake, target="192.168.1.0/28", ports=DEFAULT_PORTS)
+    assert r.probed == 14 and r.sightings == []
+    assert r.skipped_scope == 0 and r.skipped_off_limits == 0
+    with Inventory(tmp_path / "inv.db") as inv:
+        sid = inv.record(r, "t")
+        assert inv.skipped(sid) == {}
+        assert inv.sightings(sid) == []
+
+
+def _one_filtered_host_xml(reason, *, extraports=False):
+    """One host, no MAC, port 22 filtered with the given reason (or none)."""
+    attr = f' reason="{reason}"' if reason is not None else ""
+    if extraports:
+        ports = (
+            f'<extraports state="filtered" count="1"><extrareasons{attr} count="1"/></extraports>'
+        )
+    else:
+        ports = (
+            f'<port protocol="tcp" portid="22">'
+            f'<state state="filtered"{attr}/><service name="ssh"/></port>'
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE nmaprun>\n'
+        '<nmaprun scanner="nmap" version="7.98">'
+        '<host><status state="up" reason="user-set"/>'
+        '<address addr="192.168.1.99" addrtype="ipv4"/>'
+        f"<ports>{ports}</ports></host>"
+        "</nmaprun>"
+    ).encode()
+
+
+# The evidence rule is an allowlist. Every reason nmap 7.98 can emit is
+# pinned here: a reason counts only if producing it required a packet
+# from the target or from a firewall answering for it.
+@pytest.mark.parametrize(
+    "reason",
+    ["syn-ack", "reset", "conn-refused", "tcp-response", "admin-prohibited"],
+)
+def test_response_reasons_are_evidence(reason):
+    sightings = parse_nmap_xml(_one_filtered_host_xml(reason), (22,))
+    assert [s.ip for s in sightings] == ["192.168.1.99"]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "no-response",  # silence
+        "host-unreach",  # scanner's own ARP failure (local) / unreachable report
+        "net-unreach",  # unreachable report
+        "dest-unreach",  # unreachable report, other code
+        "time-exceeded",  # a router's TTL report
+        "perm-denied",  # the scanner's own OS refused the probe
+        "udp-response",  # not something a TCP connect scan can stand on
+        None,  # no reason at all: the absence of a claim is not a claim
+    ],
+)
+def test_non_response_reasons_are_not_evidence(reason):
+    assert parse_nmap_xml(_one_filtered_host_xml(reason), (22,)) == []
+
+
+@pytest.mark.parametrize(
+    "reason,evidence",
+    [("admin-prohibited", True), ("host-unreach", False), ("no-response", False)],
+)
+def test_extraports_reasons_follow_the_same_allowlist(reason, evidence):
+    sightings = parse_nmap_xml(_one_filtered_host_xml(reason, extraports=True), (22,))
+    assert (sightings != []) is evidence
+
+
 # --- mixed-backend drift -----------------------------------------------------------------
 
 
@@ -537,6 +628,49 @@ def test_mixed_backend_drift_reports_no_phantom_new_devices(tmp_path):
             + live
             + dead_host("192.168.1.2")
             + dead_host("192.168.1.3")
+            + "</nmaprun>"
+        ).encode()
+        nmap = run_backend(FakeNmapRunner(xml), ports=(22, 80))
+        b = inv.record(nmap, "t")
+        d = drift_between(inv, a, b)
+        # .2 and .3 were probed and absent in both sweeps: no phantom NEW.
+        assert d.new_devices == [] and d.vanished == []
+
+
+def test_mixed_backend_drift_reports_no_phantom_new_devices_from_host_unreach(tmp_path):
+    from it_agent.discovery import drift_between, sweep
+
+    def dead_host(ip, port_reasons):
+        ports = "".join(
+            f'<port protocol="tcp" portid="{port}">'
+            f'<state state="filtered" reason="{reason}"/></port>'
+            for port, reason in port_reasons
+        )
+        return (
+            f'<host><status state="up" reason="user-set"/>'
+            f'<address addr="{ip}" addrtype="ipv4"/>'
+            f"<ports>{ports}</ports></host>"
+        )
+
+    with Inventory(tmp_path / "inv.db") as inv:
+        net = FakeNet({"192.168.1.1": {"ping": True, "ports": {22}}})
+        stdlib = sweep(NET, scope("192.168.1.0/24"), Exclusions(), net, ports=(22, 80))
+        a = inv.record(stdlib, "t")
+        live = (
+            '<host><status state="up" reason="user-set"/>'
+            '<address addr="192.168.1.1" addrtype="ipv4"/>'
+            '<address addr="aa:bb:cc:00:00:01" addrtype="mac"/>'
+            '<ports><port protocol="tcp" portid="22">'
+            '<state state="open" reason="syn-ack"/></port></ports></host>'
+        )
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE nmaprun>\n'
+            '<nmaprun scanner="nmap" version="7.98">'
+            + live
+            # .2 is the live-sweep-3 shape: mostly silence, some host-unreach.
+            + dead_host("192.168.1.2", [(22, "no-response"), (80, "host-unreach")])
+            # .3 answered nothing at all that nmap could hear: all host-unreach.
+            + dead_host("192.168.1.3", [(22, "host-unreach"), (80, "host-unreach")])
             + "</nmaprun>"
         ).encode()
         nmap = run_backend(FakeNmapRunner(xml), ports=(22, 80))

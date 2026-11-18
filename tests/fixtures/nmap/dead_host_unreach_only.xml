@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<!-- Real nmap 7.98 output, home lab 2026-11-18: one dead address
+     (192.168.1.6) scanned right after its ARP entry was primed into the
+     FAILED state, so every probed port came back filtered/host-unreach
+     and not one is no-response. Reproduced 3/3 attempts. The host
+     element is verbatim from the capture. -->
+<nmaprun scanner="nmap" args="nmap -sT -Pn -T3 --max-retries 1 -oX -" start="1795030489" version="7.98" xmloutputversion="1.05">
+<host starttime="1795030625" endtime="1795030625"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="192.168.1.6" addrtype="ipv4"/>
+<hostnames>
+</hostnames>
+<ports><port protocol="tcp" portid="22"><state state="filtered" reason="host-unreach" reason_ttl="0"/><service name="ssh" method="table" conf="3"/></port>
+<port protocol="tcp" portid="80"><state state="filtered" reason="host-unreach" reason_ttl="0"/><service name="http" method="table" conf="3"/></port>
+<port protocol="tcp" portid="443"><state state="filtered" reason="host-unreach" reason_ttl="0"/><service name="https" method="table" conf="3"/></port>
+</ports>
+<times srtt="496128" rttvar="279100" to="1000000"/>
+</host>
+</nmaprun>
