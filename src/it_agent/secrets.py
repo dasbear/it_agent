@@ -20,6 +20,11 @@ file: key material itself never enters this process at all, the ssh
 client reads the file. There is deliberately no fallback: a handle with
 no matching variable, or an empty one, is an error, never a reason to try
 some default credential.
+
+What a resolved value *is* depends on the connector. For SSH it is a file
+path (above). For Proxmox it is the API token secret itself: the value is
+held in memory only, sent only in the ``Authorization`` header, and must
+never be written to output, exceptions, storage or the audit log.
 """
 
 from __future__ import annotations

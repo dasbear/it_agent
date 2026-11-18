@@ -19,6 +19,7 @@ from pathlib import Path
 
 from it_agent.audit import AuditLog
 from it_agent.connectors.npm import NpmCollector
+from it_agent.connectors.proxmox import PveCollector, SystemPveTransport
 from it_agent.connectors.ssh import SshCollector, SystemSshRunner
 from it_agent.connectors.tools import connector_registry
 from it_agent.connectors.unifi import UnifiCollector
@@ -104,6 +105,21 @@ def _discover_sweep(
         print(f"discover: {e}", file=sys.stderr)
         return EXIT_ERROR
     who = _operator()
+    if args.backend == "nmap" and ks.engaged():
+        # The gate only enforces the kill switch for tier 1+, but a frozen
+        # agent does not launch an external scanner either: refuse here,
+        # audited, before any runner exists (same rule as discover ssh).
+        audit.append(
+            actor=who,
+            action="net_sweep",
+            tier=0,
+            target=args.target,
+            reason=args.reason,
+            result="denied:kill_switch",
+            details={"message": "kill switch is engaged", "backend": "nmap"},
+        )
+        print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+        return EXIT_DENIED
     with Inventory(home / "inventory.db") as inv:
         gate = Gate(
             discovery_registry(scope, inv, exclusions, SystemProber(), who),
@@ -120,6 +136,7 @@ def _discover_sweep(
             max_hosts=args.max_hosts,
             resolve_names=args.resolve_names,
             allow_unresolved=args.allow_unresolved,
+            backend=args.backend,
         )
     if res.ok:
         print(res.value)
@@ -216,6 +233,139 @@ def _discover_ssh(
     for conflict in facts.conflicts:
         print(f"CONFLICT  {clean(conflict)}")
     print("host facts recorded in the inventory")
+    return EXIT_OK
+
+
+def _discover_proxmox(
+    args: argparse.Namespace, home: Path, scope: Scope, audit: AuditLog, ks: KillSwitch
+) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        profile = store.load()
+    except ProfileError as e:
+        print(f"discover: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    who = _operator()
+    if ks.engaged():
+        # Mirror discover ssh: the gate only enforces the kill switch for
+        # tier 1+, but a frozen agent opens no new connections either.
+        audit.append(
+            actor=who,
+            action="proxmox_collect",
+            tier=0,
+            target=args.target,
+            reason=args.reason,
+            result="denied:kill_switch",
+            details={"message": "kill switch is engaged"},
+        )
+        print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+        return EXIT_DENIED
+    collector = PveCollector(SystemPveTransport(), default_secrets())
+    ssh_collector = SshCollector(SystemSshRunner(), default_secrets())
+    with Inventory(home / "inventory.db") as inv:
+        gate = Gate(
+            connector_registry(
+                scope, profile, inv, ssh_collector, who, proxmox_collector=collector
+            ),
+            scope,
+            audit,
+            killswitch=ks,
+        )
+        res = gate.call(
+            "proxmox_collect",
+            actor=who,
+            target=args.target,
+            reason=args.reason,
+            token_id=args.token_id,
+            identity=args.identity,
+            port=args.port,
+            ca_file=args.ca_file or "",
+            allow_insecure_tls=args.allow_insecure_tls,
+            allow_unresolved=args.allow_unresolved,
+        )
+    if not res.ok:
+        print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+        if res.outcome == "denied":
+            return EXIT_DENIED
+        return EXIT_ERROR if res.code in ("PveRefused", "SecretError") else EXIT_TOOL_ERROR
+    facts = res.value
+    if args.format == "json":
+        print(
+            json.dumps(
+                {
+                    "target": facts.target,
+                    "port": facts.port,
+                    "token_id": facts.token_id,
+                    "version": facts.version,
+                    "tls_insecure": facts.tls_insecure,
+                    "nodes": [
+                        {
+                            "node": n.name,
+                            "status": n.status,
+                            "cpu": n.cpu,
+                            "maxcpu": n.maxcpu,
+                            "mem": n.mem,
+                            "maxmem": n.maxmem,
+                            "uptime": n.uptime,
+                        }
+                        for n in facts.nodes
+                    ],
+                    "guests": [
+                        {
+                            "node": g.node,
+                            "vmid": g.vmid,
+                            "type": g.type,
+                            "name": g.name,
+                            "status": g.status,
+                        }
+                        for g in facts.guests
+                    ],
+                    "storages": [
+                        {
+                            "node": s.node,
+                            "storage": s.storage,
+                            "type": s.type,
+                            "status": s.status,
+                        }
+                        for s in facts.storages
+                    ],
+                    "failures": list(facts.failures),
+                    "truncated": list(facts.truncated),
+                    "conflicts": list(facts.conflicts),
+                },
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    if facts.tls_insecure:
+        print(
+            "WARNING: TLS verification is DISABLED for this connection "
+            "(--allow-insecure-tls); the API token could be intercepted"
+        )
+    print(
+        f"proxmox {facts.target}: version {clean(facts.version or '-')}, "
+        f"{len(facts.nodes)} node(s), {len(facts.guests)} guest(s), "
+        f"{len(facts.storages)} storage(s)"
+    )
+    for n in facts.nodes:
+        print(f"node {clean(n.name)}  status {clean(n.status or '-')}")
+    for g in facts.guests:
+        print(
+            f"guest {g.type}/{g.vmid}  {clean(g.name or '-')}  "
+            f"on {clean(g.node)}  ({clean(g.status or '-')})"
+        )
+    for s in facts.storages:
+        print(
+            f"storage {clean(s.storage)}  on {clean(s.node)}  "
+            f"type {clean(s.type or '-')}  ({clean(s.status or '-')})"
+        )
+    if facts.failures:
+        print(f"endpoints failed: {'; '.join(facts.failures)}")
+    if facts.truncated:
+        print(f"responses too large: {', '.join(facts.truncated)}")
+    for conflict in facts.conflicts:
+        print(f"CONFLICT  {clean(conflict)}")
+    print("proxmox facts recorded in the inventory")
     return EXIT_OK
 
 
@@ -640,6 +790,12 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--reason", required=True)
     sw.add_argument("--profile", help="profile directory (default: <home>/profile)")
     sw.add_argument("--ports", help="comma separated TCP ports (default: a short common list)")
+    sw.add_argument(
+        "--backend",
+        choices=("stdlib", "nmap"),
+        default="stdlib",
+        help="probe backend (default: stdlib; nmap needs the nmap binary installed)",
+    )
     sw.add_argument("--max-hosts", type=int, default=512)
     sw.add_argument("--resolve-names", action="store_true", help="reverse DNS for live hosts")
     sw.add_argument(
@@ -671,6 +827,37 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="connect even if some off-limits entries could not be mapped to addresses",
     )
+    px = dsub.add_parser("proxmox", help="collect read-only facts from a Proxmox VE API")
+    px.add_argument("target", help="IP address or hostname, inside the scope")
+    px.add_argument(
+        "--token-id",
+        required=True,
+        help="API token id, user@realm!tokenname (not a secret)",
+    )
+    px.add_argument(
+        "--identity",
+        required=True,
+        help="secrets handle for the token secret, e.g. env:pve1 (never the secret itself)",
+    )
+    px.add_argument("--port", type=int, default=8006)
+    px.add_argument(
+        "--ca-file",
+        help="CA/cert file to verify the API TLS certificate (self-signed homelab certs)",
+    )
+    px.add_argument(
+        "--allow-insecure-tls",
+        action="store_true",
+        help="DANGER: do not verify the API TLS certificate; recorded in the audit log",
+    )
+    px.add_argument("--reason", required=True)
+    px.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    px.add_argument("--format", choices=("text", "json"), default="text")
+    px.add_argument(
+        "--allow-unresolved",
+        action="store_true",
+        help="connect even if some off-limits entries could not be mapped to addresses",
+    )
+
     un = dsub.add_parser("unifi", help="collect devices and clients from a UniFi OS device")
     un.add_argument("target", help="IP address or hostname, inside the scope")
     un.add_argument("--user", required=True, help="UniFi login name or email")
@@ -805,7 +992,13 @@ def main(argv: list[str] | None = None) -> int:
             return _report(args, home, audit)
         if args.cmd == "discover" and args.discover_cmd == "drift":
             return _discover_drift(args, home)
-        if args.cmd == "discover" and args.discover_cmd not in ("sweep", "ssh", "unifi", "npm"):
+        if args.cmd == "discover" and args.discover_cmd not in (
+            "sweep",
+            "ssh",
+            "proxmox",
+            "unifi",
+            "npm",
+        ):
             return _discover_read(args, home)
 
         scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
@@ -826,6 +1019,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "discover" and args.discover_cmd == "ssh":
             return _discover_ssh(args, home, scope, audit, ks)
+
+        if args.cmd == "discover" and args.discover_cmd == "proxmox":
+            return _discover_proxmox(args, home, scope, audit, ks)
 
         if args.cmd == "discover" and args.discover_cmd == "unifi":
             return _discover_unifi(args, home, scope, audit, ks)

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from it_agent.connectors.npm import NpmCollector, NpmFacts
 from it_agent.connectors.npm import find_conflicts as npm_conflicts
+from it_agent.connectors.proxmox import PveCollector
+from it_agent.connectors.proxmox import find_conflicts as pve_find_conflicts
 from it_agent.connectors.ssh import HostFacts, SshCollector, find_conflicts
 from it_agent.connectors.unifi import UnifiCollector, UnifiFacts
 from it_agent.connectors.unifi import find_conflicts as unifi_conflicts
@@ -18,6 +20,9 @@ from it_agent.discovery.inventory import (
     NpmDeadHostRow,
     NpmProxyHostRow,
     NpmRedirectionHostRow,
+    PveGuestRecord,
+    PveNodeRecord,
+    PveStorageRecord,
     UnifiClientRow,
     UnifiDeviceRow,
 )
@@ -38,6 +43,7 @@ def connector_registry(
     inventory: Inventory,
     collector: SshCollector | None,
     actor: str,
+    proxmox_collector: PveCollector | None = None,
     *,
     unifi_collector: UnifiCollector | None = None,
     npm_collector: NpmCollector | None = None,
@@ -83,6 +89,60 @@ def connector_registry(
                 kernel=facts.kernel,
                 arch=facts.arch,
                 uptime_seconds=facts.uptime_seconds,
+            )
+            return facts
+
+    if proxmox_collector is not None:
+
+        @reg.register(
+            "proxmox_collect",
+            Tier.OBSERVE,
+            "Read-only Proxmox VE API collection: version, nodes, VMs, LXCs and "
+            "storages via a fixed GET allowlist. API token by secrets handle only.",
+        )
+        def proxmox_collect(
+            target: str,
+            token_id: str = "",
+            identity: str = "",
+            port: int = 8006,
+            ca_file: str = "",
+            allow_insecure_tls: bool = False,
+            allow_unresolved: bool = False,
+            **_: object,
+        ):
+            facts = proxmox_collector.collect(
+                target,
+                token_id=str(token_id),
+                identity_ref=str(identity),
+                port=int(port),
+                ca_file=str(ca_file) or None,
+                allow_insecure_tls=bool(allow_insecure_tls),
+                exclusions=exclusions,
+                allow_unresolved=bool(allow_unresolved),
+            )
+            sighting = inventory.latest_sighting(facts.target)
+            facts.conflicts = pve_find_conflicts(
+                facts,
+                sighting_hostname=sighting.hostname if sighting else None,
+                profile_names=_profile_names(profile),
+            )
+            inventory.record_proxmox_facts(
+                target=facts.target,
+                actor=actor,
+                token_id=facts.token_id,
+                version=facts.version,
+                tls_insecure=facts.tls_insecure,
+                failures=facts.failures,
+                nodes=tuple(
+                    PveNodeRecord(n.name, n.status, n.cpu, n.maxcpu, n.mem, n.maxmem, n.uptime)
+                    for n in facts.nodes
+                ),
+                guests=tuple(
+                    PveGuestRecord(g.node, g.vmid, g.type, g.name, g.status) for g in facts.guests
+                ),
+                storages=tuple(
+                    PveStorageRecord(s.node, s.storage, s.type, s.status) for s in facts.storages
+                ),
             )
             return facts
 

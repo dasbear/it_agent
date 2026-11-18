@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS sweeps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
     ports TEXT NOT NULL, probed INTEGER NOT NULL, up INTEGER NOT NULL,
-    skipped_off_limits INTEGER NOT NULL, skipped_scope INTEGER NOT NULL
+    skipped_off_limits INTEGER NOT NULL, skipped_scope INTEGER NOT NULL,
+    backend TEXT NOT NULL DEFAULT 'stdlib'
 );
 CREATE TABLE IF NOT EXISTS sightings (
     sweep_id INTEGER NOT NULL REFERENCES sweeps(id),
@@ -44,6 +45,34 @@ CREATE TABLE IF NOT EXISTS host_facts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
     hostname TEXT, os TEXT, kernel TEXT, arch TEXT, uptime_seconds INTEGER
+);
+-- Proxmox collections (connectors), appended per collection like
+-- host_facts. Guests are keyed by (node, vmid, type): the same VMID on
+-- two nodes is two different guests. Values are network-supplied and
+-- already sanitised by the connector. tls_insecure records that the
+-- operator explicitly disabled TLS verification for that collection.
+CREATE TABLE IF NOT EXISTS pve_collections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
+    token_id TEXT, version TEXT, tls_insecure INTEGER NOT NULL DEFAULT 0,
+    failures TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pve_nodes (
+    collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
+    node TEXT NOT NULL, status TEXT, cpu REAL, maxcpu INTEGER,
+    mem INTEGER, maxmem INTEGER, uptime INTEGER,
+    PRIMARY KEY (collection_id, node)
+);
+CREATE TABLE IF NOT EXISTS pve_guests (
+    collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
+    node TEXT NOT NULL, vmid INTEGER NOT NULL, type TEXT NOT NULL,
+    name TEXT, status TEXT,
+    PRIMARY KEY (collection_id, node, vmid, type)
+);
+CREATE TABLE IF NOT EXISTS pve_storages (
+    collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
+    node TEXT NOT NULL, storage TEXT NOT NULL, type TEXT, status TEXT,
+    PRIMARY KEY (collection_id, node, storage)
 );
 -- UniFi collections (connectors): one row per collection, then the
 -- devices and clients it saw. insecure_tls records whether the operator
@@ -98,6 +127,49 @@ class HostFactsRecord:
     kernel: str | None
     arch: str | None
     uptime_seconds: int | None
+
+
+@dataclass(frozen=True)
+class PveNodeRecord:
+    node: str
+    status: str | None
+    cpu: float | None
+    maxcpu: int | None
+    mem: int | None
+    maxmem: int | None
+    uptime: int | None
+
+
+@dataclass(frozen=True)
+class PveGuestRecord:
+    node: str
+    vmid: int
+    type: str
+    name: str | None
+    status: str | None
+
+
+@dataclass(frozen=True)
+class PveStorageRecord:
+    node: str
+    storage: str
+    type: str | None
+    status: str | None
+
+
+@dataclass(frozen=True)
+class PveCollectionRecord:
+    id: int
+    ts: str
+    target: str
+    actor: str
+    token_id: str | None
+    version: str | None
+    tls_insecure: bool
+    failures: tuple[str, ...]
+    nodes: tuple[PveNodeRecord, ...]
+    guests: tuple[PveGuestRecord, ...]
+    storages: tuple[PveStorageRecord, ...]
 
 
 @dataclass(frozen=True)
@@ -176,6 +248,9 @@ class SweepRecord:
     # of two sweeps' probed lists, so it needs the lists, not just the counts.
     ports: tuple[int, ...] = ()
     skipped_scope: int = 0
+    # Which probe backend produced the sweep. Sweeps recorded before the
+    # column existed read back as "stdlib", the only backend there was.
+    backend: str = "stdlib"
 
 
 class Inventory:
@@ -183,6 +258,13 @@ class Inventory:
         self._db = sqlite3.connect(str(path))
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_SCHEMA)
+        # Databases created before the backend column existed: add it.
+        # Existing rows get the default, which is correct — stdlib was
+        # the only backend when they were recorded.
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(sweeps)")}
+        if "backend" not in cols:
+            self._db.execute("ALTER TABLE sweeps ADD COLUMN backend TEXT NOT NULL DEFAULT 'stdlib'")
+            self._db.commit()
 
     def close(self) -> None:
         self._db.close()
@@ -197,7 +279,7 @@ class Inventory:
         with self._db:
             cur = self._db.execute(
                 "INSERT INTO sweeps (ts, target, actor, ports, probed, up, skipped_off_limits,"
-                " skipped_scope) VALUES (?,?,?,?,?,?,?,?)",
+                " skipped_scope, backend) VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     datetime.now(UTC).isoformat(timespec="seconds"),
                     result.target,
@@ -207,6 +289,7 @@ class Inventory:
                     len(result.sightings),
                     result.skipped_off_limits,
                     result.skipped_scope,
+                    result.backend,
                 ),
             )
             sweep_id = int(cur.lastrowid or 0)
@@ -252,6 +335,7 @@ class Inventory:
             skipped_off_limits=row["skipped_off_limits"],
             ports=tuple(json.loads(row["ports"])),
             skipped_scope=row["skipped_scope"],
+            backend=row["backend"] if "backend" in row.keys() else "stdlib",
         )
 
     def skipped(self, sweep_id: int) -> dict[str, str]:
@@ -341,6 +425,98 @@ class Inventory:
             kernel=row["kernel"],
             arch=row["arch"],
             uptime_seconds=row["uptime_seconds"],
+        )
+
+    def record_proxmox_facts(
+        self,
+        *,
+        target: str,
+        actor: str,
+        token_id: str | None,
+        version: str | None,
+        tls_insecure: bool,
+        failures: tuple[str, ...],
+        nodes: tuple[PveNodeRecord, ...],
+        guests: tuple[PveGuestRecord, ...],
+        storages: tuple[PveStorageRecord, ...],
+    ) -> int:
+        with self._db:
+            cur = self._db.execute(
+                "INSERT INTO pve_collections (ts, target, actor, token_id, version,"
+                " tls_insecure, failures) VALUES (?,?,?,?,?,?,?)",
+                (
+                    datetime.now(UTC).isoformat(timespec="seconds"),
+                    target,
+                    actor,
+                    token_id,
+                    version,
+                    1 if tls_insecure else 0,
+                    json.dumps(list(failures)),
+                ),
+            )
+            collection_id = int(cur.lastrowid or 0)
+            self._db.executemany(
+                "INSERT INTO pve_nodes (collection_id, node, status, cpu, maxcpu, mem,"
+                " maxmem, uptime) VALUES (?,?,?,?,?,?,?,?)",
+                [
+                    (collection_id, n.node, n.status, n.cpu, n.maxcpu, n.mem, n.maxmem, n.uptime)
+                    for n in nodes
+                ],
+            )
+            self._db.executemany(
+                "INSERT INTO pve_guests (collection_id, node, vmid, type, name, status)"
+                " VALUES (?,?,?,?,?,?)",
+                [(collection_id, g.node, g.vmid, g.type, g.name, g.status) for g in guests],
+            )
+            self._db.executemany(
+                "INSERT INTO pve_storages (collection_id, node, storage, type, status)"
+                " VALUES (?,?,?,?,?)",
+                [(collection_id, s.node, s.storage, s.type, s.status) for s in storages],
+            )
+        return collection_id
+
+    def latest_proxmox_facts(self, target: str) -> PveCollectionRecord | None:
+        row = self._db.execute(
+            "SELECT * FROM pve_collections WHERE target = ? ORDER BY id DESC LIMIT 1",
+            (target,),
+        ).fetchone()
+        if row is None:
+            return None
+        cid = row["id"]
+        nodes = tuple(
+            PveNodeRecord(
+                r["node"], r["status"], r["cpu"], r["maxcpu"], r["mem"], r["maxmem"], r["uptime"]
+            )
+            for r in self._db.execute(
+                "SELECT * FROM pve_nodes WHERE collection_id = ? ORDER BY node", (cid,)
+            )
+        )
+        guests = tuple(
+            PveGuestRecord(r["node"], r["vmid"], r["type"], r["name"], r["status"])
+            for r in self._db.execute(
+                "SELECT * FROM pve_guests WHERE collection_id = ? ORDER BY node, vmid, type",
+                (cid,),
+            )
+        )
+        storages = tuple(
+            PveStorageRecord(r["node"], r["storage"], r["type"], r["status"])
+            for r in self._db.execute(
+                "SELECT * FROM pve_storages WHERE collection_id = ? ORDER BY node, storage",
+                (cid,),
+            )
+        )
+        return PveCollectionRecord(
+            id=cid,
+            ts=row["ts"],
+            target=row["target"],
+            actor=row["actor"],
+            token_id=row["token_id"],
+            version=row["version"],
+            tls_insecure=bool(row["tls_insecure"]),
+            failures=tuple(json.loads(row["failures"])),
+            nodes=nodes,
+            guests=guests,
+            storages=storages,
         )
 
     def record_unifi_collection(

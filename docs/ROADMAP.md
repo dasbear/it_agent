@@ -29,7 +29,14 @@ Eventual customer: SMB.
 ## Phase 2 — Discovery, read-only (2–3 wks)
 - [x] Network sweep within scope (ping, TCP connect, ARP table; stdlib only, nmap can plug in later):
       `it-agent discover sweep`; honours the profile's off-limits list and refuses if it can't
-- [ ] Connectors: SSH (Linux, read-only), Proxmox API, firewall/router API,
+      Nmap backend is done (decision 0001): `it-agent discover sweep --backend nmap`
+      runs a fixed connect scan (`-sT`, no UDP/OS-detection/scripts, no option
+      passthrough) through the same gate and range partitioning, parses the
+      XML as untrusted data into the same sightings, and records the backend
+      per sweep; excluded addresses are enforced via `--exclude` and by
+      post-filtering. The stdlib backend remains the default fallback and
+      needs no nmap binary.
+- [x] Connectors: SSH (Linux, read-only), Proxmox API, firewall/router API,
       reverse proxy
       SSH is done: `it-agent discover ssh` (Tier 0, through the gate) collects
       hostname, OS, kernel and uptime with a fixed allowlist of read-only
@@ -38,8 +45,18 @@ Eventual customer: SMB.
       docs/IDEAS.md), host keys verified strictly against known_hosts, facts
       recorded in the inventory, disagreements with the sweep/profile
       surfaced as conflicts.
+      Proxmox is done: `it-agent discover proxmox` (Tier 0, through the gate)
+      collects version, nodes, VMs, LXCs and storages with a fixed GET-only
+      endpoint allowlist — no user-supplied endpoints, API-returned node
+      names validated before they reach a path. The API token secret comes
+      from a secrets handle (`env:` backend; the value is the secret itself,
+      sent only in the Authorization header), redirects are refused, TLS is
+      verified by default with a `--ca-file` option for self-signed homelab
+      certs (an explicit `--allow-insecure-tls` opt-in is audited), facts
+      recorded in the inventory, disagreements with the sweep/profile
+      surfaced as conflicts.
       UniFi (firewall/router) and Nginx Proxy Manager (reverse proxy) are
-      done on this branch: `it-agent discover unifi` and
+      done: `it-agent discover unifi` and
       `it-agent discover npm` (both Tier 0, through the gate). Each login
       is a single auth-exchange POST (UniFi session cookie + CSRF token;
       NPM bearer token); every data request is a GET on a fixed allowlist.
@@ -49,9 +66,8 @@ Eventual customer: SMB.
       `--ca-file` and a warned, recorded `--allow-insecure-tls` opt-in;
       NPM is HTTPS by default and plain HTTP needs the recorded
       `--allow-http` opt-in. Facts land in the inventory (`unifi_*`,
-      `npm_*` tables); disagreements surface as conflicts. The Proxmox API
-      connector lives on MR !12's branch, so this box stays unticked here
-      until both branches land.
+      `npm_*` tables); disagreements surface as conflicts. With SSH,
+      Proxmox, UniFi and NPM all landed, this box is ticked.
 - [x] Asset inventory (SQLite) and reconcile against profile: unlisted devices, listed-but-silent
       systems, risky services (`discover list|diff`, and merged into `report`)
 - [x] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile

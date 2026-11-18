@@ -11,6 +11,7 @@ from it_agent.discovery.drift import (
 )
 from it_agent.discovery.exclusions import Exclusions
 from it_agent.discovery.inventory import Inventory
+from it_agent.discovery.nmap import NmapFailed, nmap_sweep, parse_nmap_xml
 from it_agent.discovery.reconcile import Reconciliation, reconcile
 from it_agent.discovery.sweep import Sighting, SweepRefused, SweepResult, sweep
 
@@ -20,6 +21,7 @@ __all__ = [
     "Inventory",
     "MacChange",
     "MovedDevice",
+    "NmapFailed",
     "PortChange",
     "Reconciliation",
     "Sighting",
@@ -28,6 +30,8 @@ __all__ = [
     "drift_between",
     "drift_findings_for_report",
     "latest_drift",
+    "nmap_sweep",
+    "parse_nmap_xml",
     "reconcile",
     "sweep",
 ]
