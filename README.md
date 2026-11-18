@@ -42,6 +42,7 @@ uv run it-agent report               # risks and gaps from the profile (--format
 uv run it-agent discover sweep 192.168.1.0/24 --reason "weekly inventory"   # needs scope.yaml
 uv run it-agent discover sweep 192.168.1.0/24 --reason "weekly inventory" --backend nmap   # same sweep via nmap (needs the nmap binary)
 uv run it-agent discover ssh 192.168.1.10 --user itagent --identity env:ssh-pve1 --reason "host facts"   # read-only SSH fact collection
+uv run it-agent discover proxmox 192.168.1.10 --token-id itagent@pve!agent --identity env:pve1 --reason "cluster inventory"   # read-only Proxmox API collection
 uv run it-agent discover diff        # what the sweep found vs what the profile says
 uv run it-agent discover drift       # what changed since the previous sweep of the same range
 ```
@@ -115,6 +116,43 @@ variable is an error — there is no fallback to your default keys. Host
 keys are verified against your `known_hosts` with
 `StrictHostKeyChecking=yes`: an unknown or changed key fails the
 collection. Use a dedicated, least-privilege account and key per host.
+
+## Proxmox connector and API tokens
+
+`discover proxmox` collects an inventory picture from one Proxmox VE
+host (version, nodes, VMs, LXCs, storages) in scope, through the gate,
+Tier 0. What it can ask the API is fixed: a GET-only allowlist
+(`/version`, `/nodes`, `/cluster/resources`, and per-node
+`status`/`storage`) — there is no way to name another endpoint, and
+node names taken from API responses are validated before they can
+become part of a path. Facts land in the inventory (`pve_*` tables);
+a node the profile lists at a different address, or a name that
+disagrees with the latest sweep, is printed as a conflict, never
+silently overwritten. One endpoint failing is recorded and the rest
+of the picture is kept.
+
+Authentication is a Proxmox API token. The token *id*
+(`user@realm!tokenname`) is passed in the open with `--token-id`; the
+token *secret* is a secrets handle, like SSH — but note the
+difference: for SSH the `env:` value is a key *file path*, while for
+Proxmox the `env:` value *is* the token secret itself:
+
+```bash
+export IT_AGENT_SECRET_PVE1='<the token secret>'   # the secret itself
+```
+
+The secret is sent only in the `Authorization` header — never in a
+URL — and never appears in output, the audit log, or the inventory.
+Redirects from the API are refused, so the header can never be
+forwarded to another host.
+
+TLS is verified by default. A homelab Proxmox usually has a
+self-signed certificate: export the node's certificate/CA and pass
+`--ca-file <path>` to verify properly. `--allow-insecure-tls` skips
+verification entirely; it is off by default, prints a loud warning,
+and is recorded in the audit log and the inventory. Prefer
+`--ca-file`, and use a dedicated least-privilege token (read-only
+role) for the agent.
 
 ## Development
 

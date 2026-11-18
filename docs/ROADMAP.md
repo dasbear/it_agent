@@ -46,6 +46,17 @@ Eventual customer: SMB.
       recorded in the inventory, disagreements with the sweep/profile
       surfaced as conflicts. Proxmox API, firewall/router and reverse proxy
       connectors are still to do.
+      Proxmox is done: `it-agent discover proxmox` (Tier 0, through the gate)
+      collects version, nodes, VMs, LXCs and storages with a fixed GET-only
+      endpoint allowlist — no user-supplied endpoints, API-returned node
+      names validated before they reach a path. The API token secret comes
+      from a secrets handle (`env:` backend; the value is the secret itself,
+      sent only in the Authorization header), redirects are refused, TLS is
+      verified by default with a `--ca-file` option for self-signed homelab
+      certs (an explicit `--allow-insecure-tls` opt-in is audited), facts
+      recorded in the inventory, disagreements with the sweep/profile
+      surfaced as conflicts. Firewall/router and reverse proxy connectors
+      are still to do.
 - [x] Asset inventory (SQLite) and reconcile against profile: unlisted devices, listed-but-silent
       systems, risky services (`discover list|diff`, and merged into `report`)
 - [x] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile
