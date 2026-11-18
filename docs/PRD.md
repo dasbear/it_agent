@@ -26,6 +26,22 @@ An agent that can be dropped into a network and:
 - **Eventual user:** SMB admin or MSP technician. Not in scope until the lab
   deployment is proven (see ROADMAP).
 
+### Who the interview is for
+
+The interview is written for a non-technical SMB operator — the owner who
+runs the business, with no IT staff to ask. That sets the bar for every
+question:
+
+- Plain language and everyday examples (the till, the camera recorder, the
+  box the internet comes into). A technical term may only appear if the
+  question itself explains it in a clause.
+- "Not sure" is always an acceptable answer, in the operator's own words —
+  it records a gap and moves on, never a dead end.
+- No answer a normal person would give may break anything downstream: an
+  answer is interpreted into a sane fact, validated with a plain-language
+  re-ask that says what to type instead, or recorded as a gap. It is never
+  recorded verbatim into a field that machinery later has to resolve.
+
 ## Trust model (core requirement)
 
 | Tier | Name | Behaviour |

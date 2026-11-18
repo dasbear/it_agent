@@ -20,9 +20,9 @@ import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import ValidationError
 
@@ -32,18 +32,47 @@ from it_agent.profile.facts import NOT_APPLICABLE, Confidence, Fact, Source, slu
 from it_agent.profile.models import MaintenanceWindow, Profile, ProfileRefError
 
 _DONT_KNOW = {"?", "dk", "idk", "unknown", "dont know", "don't know", "do not know"}
+# The same idea in the words a non-technical operator actually types. These
+# are matched against the normalised answer (see _normalize_answer), so case
+# and trailing punctuation do not matter. "Not sure" must always be a safe
+# answer: it records the same gap "?" does, for every kind of question.
+_DONT_KNOW_PHRASES = {
+    "not sure",
+    "i'm not sure",
+    "im not sure",
+    "i am not sure",
+    "unsure",
+    "not certain",
+    "i don't know",
+    "i dont know",
+    "i do not know",
+    "dunno",
+    "i dunno",
+    "no idea",
+    "i have no idea",
+    "have no idea",
+    "no clue",
+    "i have no clue",
+    "not a clue",
+    "beats me",
+    "what's that",
+    "whats that",
+    "what is that",
+    "what does that mean",
+}
 _SKIP = {"skip", "later", "pass"}
 _NOT_APPLICABLE = {"n/a", "na", "not applicable", "none"}
-_TRUE = {"y", "yes", "true", "1"}
-_FALSE = {"n", "no", "false", "0"}
+_TRUE = {"y", "yes", "true", "1", "yeah", "yep", "yup"}
+_FALSE = {"n", "no", "false", "0", "nope", "nah"}
 _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _DAY_GROUPS = {
     "daily": _DAYS,
     "weekdays": _DAYS[:5],
     "weekends": _DAYS[5:],
 }
+_TIME = r"\d{1,2}(?::\d{2})?\s*(?:am|pm)?"
 _WINDOW_RE = re.compile(
-    r"^(?P<days>[a-z, ]+?)\s+(?P<start>\d{1,2}:\d{2})\s*-\s*(?P<end>\d{1,2}:\d{2})"
+    rf"^(?P<days>[a-z, ]+?)\s+(?P<start>{_TIME})\s*(?:-|\bto\b)\s*(?P<end>{_TIME})"
     r"(?:\s+(?P<tz>[A-Za-z_]+(?:/[A-Za-z_+-]+)*))?$",
     re.IGNORECASE,
 )
@@ -93,6 +122,100 @@ _HOSTNAME_RE = re.compile(rf"^{_HOST_LABEL}(?:\.{_HOST_LABEL})*$")
 def _normalize_answer(text: str) -> str:
     """Lowercased, whitespace-collapsed, trailing punctuation removed."""
     return " ".join(text.lower().split()).strip(" .!?")
+
+
+def _is_dont_know(normalised: str) -> bool:
+    """True for a natural 'I have no idea / someone else would know' answer.
+
+    Anything starting with "ask " ("ask my son", "ask the IT guy") is the
+    operator pointing at the person who would know: a gap, not a fact.
+    """
+    return normalised in _DONT_KNOW_PHRASES or normalised.startswith("ask ")
+
+
+def _repair_address(text: str) -> str:
+    """Undo the ways people say an address out loud: '192 dot 168 dot 1 dot 5'.
+
+    Only the spoken punctuation is rewritten; the result still has to parse
+    as a real address before anything is recorded.
+    """
+    t = " ".join(text.lower().split())
+    t = re.sub(r"\s*\bdot\b\s*", ".", t)
+    t = re.sub(r"\s*\.\s*", ".", t)
+    t = re.sub(r"\s+slash\s+", "/", t)
+    return t.strip(" .")
+
+
+def _fact_value_kind(obj: Any, attr: str) -> str | None:
+    """'address' or 'cidr' if the field is a Fact[Address]/Fact[Cidr], else None."""
+    ann = type(obj).model_fields[attr].annotation
+    stack: list[Any] = [ann]
+    seen: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        name = getattr(getattr(item, "func", None), "__name__", "")
+        if name == "_check_address":
+            return "address"
+        if name == "_check_cidr":
+            return "cidr"
+        stack.extend(get_args(item))
+        # Fact[Address] is a concrete subclass, not an alias: its own `value`
+        # field carries the checked annotation
+        fields = getattr(item, "model_fields", None)
+        if isinstance(fields, dict) and "value" in fields:
+            stack.append(fields["value"].annotation)
+    return None
+
+
+def _checked_address(kind: str, text: str) -> str:
+    """Validate (after a spoken-form repair) an address/range answer.
+
+    Raises a plain-language AnswerError instead of letting the schema's
+    'does not appear to be an IPv4 address' reach the operator.
+    """
+    repaired = _repair_address(text)
+    try:
+        if kind == "address":
+            return str(ipaddress.ip_address(repaired))
+        return str(ipaddress.ip_network(repaired, strict=True))
+    except ValueError:
+        if kind == "address":
+            raise AnswerError(
+                f"{text!r} doesn't look like an address number. It should be four "
+                "numbers with dots between them, like 192.168.1.50 — it's often on "
+                "a sticker on the box, or in its network settings. Or say 'not sure'."
+            ) from None
+        raise AnswerError(
+            f"{text!r} doesn't look like an address range. It should look like "
+            "192.168.1.0/24 — you'll find it in your router's settings. Please "
+            "don't guess this one: say 'not sure' if you can't find it."
+        ) from None
+
+
+_MONTH_DATE_FORMATS = ("%B %d %Y", "%d %B %Y", "%B %Y", "%b %d %Y", "%d %b %Y", "%b %Y")
+
+
+def _parse_date(text: str) -> date | None:
+    """ISO first, then the way people say dates: 'March 15 2026', '15 March 2026'.
+
+    'March 2026' means the first of that month. Relative answers ('last
+    Tuesday') are deliberately not guessed: they return None and re-ask.
+    """
+    t = " ".join(text.replace(",", " ").split())
+    t = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", t, flags=re.IGNORECASE)
+    try:
+        return date.fromisoformat(t)
+    except ValueError:
+        pass
+    for fmt in _MONTH_DATE_FORMATS:
+        try:
+            return datetime.strptime(t, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def _negative_form(text: str) -> tuple[str, str | None] | None:
@@ -275,13 +398,19 @@ class Interview:
         """Apply an answer. Returns a short confirmation; raises AnswerError to re-ask."""
         text = raw.strip()
         if not text:
-            raise AnswerError("empty answer: type a value, '?' if you don't know, or 'skip'")
+            raise AnswerError(
+                "I didn't catch that. Type an answer, or say 'not sure' if you don't know."
+            )
         low = text.lower()
+        norm = _normalize_answer(text)
         q = ask.question
 
-        if low in _SKIP | _DONT_KNOW:
+        if low in _SKIP or norm in _SKIP:
             self.state.asked.add(_key(q, ask.entity_id))
-            return "left unknown" if low in _DONT_KNOW else "skipped"
+            return "skipped"
+        if low in _DONT_KNOW or norm in _DONT_KNOW_PHRASES or _is_dont_know(norm):
+            self.state.asked.add(_key(q, ask.entity_id))
+            return "left unknown"
 
         if q.kind is Kind.ENTITIES:
             return self._answer_entities(ask, text)
@@ -302,7 +431,10 @@ class Interview:
                 return "noted: none"
             valid = ask.options
             if low not in valid:
-                raise AnswerError(f"unknown id {text!r}; choose one of: {', '.join(valid)}")
+                raise AnswerError(
+                    f"I don't have anything called {text!r} — the ones I know are: "
+                    f"{', '.join(valid)}. Type one of those, or say 'not sure'."
+                )
             setattr(c_obj, attr, low)
             msg = f"set to {low}"
         elif low in _NOT_APPLICABLE and not exact_choice:
@@ -310,6 +442,9 @@ class Interview:
             msg = "noted as not applicable"
         else:
             value = self._parse(q, text)
+            kind = _fact_value_kind(c_obj, attr)
+            if kind is not None and isinstance(value, str):
+                value = _checked_address(kind, text)
             setattr(c_obj, attr, self._fact(value))
             msg = f"recorded {value}"
 
@@ -342,20 +477,27 @@ class Interview:
                 return True
             if low in _FALSE:
                 return False
-            raise AnswerError("please answer yes or no")
+            raise AnswerError("just yes or no for this one — or say 'not sure' if you don't know")
         if q.kind is Kind.INT:
             try:
                 n = int(text.replace(",", ""))
             except ValueError:
-                raise AnswerError("please give a whole number") from None
+                raise AnswerError(
+                    "I need just a number there — like 4 or 12, no words. Or say 'not sure'."
+                ) from None
             if n < 0:
-                raise AnswerError("please give a number that is 0 or more")
+                raise AnswerError(
+                    "that number can't be less than zero — try again, or say 'not sure'"
+                )
             return n
         if q.kind is Kind.DATE:
-            try:
-                return date.fromisoformat(text)
-            except ValueError:
-                raise AnswerError("please give a date as YYYY-MM-DD") from None
+            parsed = _parse_date(text)
+            if parsed is None:
+                raise AnswerError(
+                    "I need that as a date — like 2026-03-15, or 'March 15 2026'. "
+                    "Or say 'not sure'."
+                )
+            return parsed
         if q.kind is Kind.CHOICE and q.allow_other:
             # exact match only: a prefix could silently turn "go-daddy" into "google"
             exact = [c for c in q.choices if c.lower() == low]
@@ -365,7 +507,7 @@ class Interview:
                 c for c in q.choices if c.lower().startswith(low)
             ]
             if len(hits) != 1:
-                raise AnswerError(f"please choose one of: {', '.join(q.choices)}")
+                raise AnswerError(f"pick one of these: {', '.join(q.choices)} — or say 'not sure'")
             return hits[0]
         return text
 
@@ -376,7 +518,10 @@ class Interview:
             checked.check_refs()
         except ValidationError as e:
             first = e.errors()[0]
-            raise AnswerError(f"not valid here: {first['msg']}") from None
+            raise AnswerError(
+                f"I can't use that answer as it stands ({first['msg']}). "
+                "Try again, or say 'not sure' to leave it for now."
+            ) from None
         except ProfileRefError as e:
             raise AnswerError(str(e)) from None
         checked.meta.last_interview = self.today
@@ -396,11 +541,12 @@ class Interview:
             text = form[1] or ""
         names = [n.strip() for n in re.split(r"[,\n]", text) if n.strip()]
         if not names:
-            raise AnswerError("give at least one name, or 'none'")
+            raise AnswerError("give me at least one name — or say 'none' if there aren't any")
         for name in names:
             if _normalize_answer(name) in _NEGATIVE_WORDS:
                 raise AnswerError(
-                    f"{name!r} is not a name; if you mean there are none, answer 'none' on its own"
+                    f"{name!r} sounds like you mean there are none — if so, just say "
+                    "'none' on its own; otherwise give me the real names"
                 )
         candidate = copy.deepcopy(self.profile)
         added = self._append_items(candidate, q.field, names)
@@ -418,7 +564,10 @@ class Interview:
         for name in names:
             base = slugify(name)
             if not base:
-                raise AnswerError(f"{name!r} cannot be turned into an id; use letters or digits")
+                raise AnswerError(
+                    f"I can't make a name out of {name!r} — a name needs some letters "
+                    "or numbers in it. What do you call it?"
+                )
             sid, n = base, 2
             while sid in taken:
                 sid, n = f"{base[:58]}-{n}", n + 1
@@ -452,8 +601,8 @@ class Interview:
             bad = [n for n in names if self._valid_target(n) is None]
             if not names or bad:
                 raise AnswerError(
-                    "after 'except' I need entries I can map to an address; "
-                    f"{(bad or names)[0]!r} is not one — {self._target_guidance()}"
+                    "after 'except' I need something I can pick out on the network, "
+                    f"and {(bad or names)[0]!r} isn't one. {self._target_guidance()}"
                 )
             return self._record_targets(ask, names)
         head = _NEGATIVE_HEAD_COMMA_RE.match(text)
@@ -462,27 +611,33 @@ class Interview:
             valid = [s for s in segments if self._valid_target(s) is not None]
             if valid:
                 raise AnswerError(
-                    f"you said 'nothing' but also listed {valid[0]!r}; "
-                    "if it belongs on the list, name it without the 'nothing'"
+                    f"you said 'nothing' but then mentioned {valid[0]!r} — if that one "
+                    "should be on the list, tell me just its name or number, without "
+                    "the 'nothing'"
                 )
             self.state.asked.add(key)
             return "noted: none"
         names = self._split_targets(text)
         if not names:
-            raise AnswerError(f"give at least one entry, or 'none' — {self._target_guidance()}")
+            raise AnswerError(
+                f"tell me at least one, or say 'none' if there isn't anything. "
+                f"{self._target_guidance()}"
+            )
         bad = [n for n in names if self._valid_target(n) is None]
         if bad:
             raise AnswerError(
-                f"{bad[0]!r} cannot be mapped to an address — {self._target_guidance()}"
+                f"I can't pick out {bad[0]!r} on a network. {self._target_guidance()}"
             )
         return self._record_targets(ask, names)
 
     @staticmethod
     def _target_guidance() -> str:
         return (
-            "use an IP address, a CIDR (e.g. 10.0.5.0/24), a full hostname "
-            "(e.g. nas.example.com), or the name of a host or device already "
-            "in the profile"
+            "Give me its address number — the one that looks like 192.168.1.50 — "
+            "a whole range of numbers like 192.168.1.0/24, its full network name "
+            "(like nas.example.com), or the name of a computer or device you have "
+            "already told me about. If you don't know it, say 'not sure' and we'll "
+            "leave it off the list."
         )
 
     @staticmethod
@@ -508,8 +663,25 @@ class Interview:
     def _valid_target(self, raw: str) -> str | None:
         """The value to record for a target entry, or None if it can never resolve."""
         t = raw.strip().rstrip(".,;!").strip()
-        if not t or any(ch.isspace() for ch in t):
+        if not t:
             return None
+        repaired = _repair_address(t)
+        if repaired != t:
+            # "192 dot 168 dot 1 dot 50": the spoken form of an address.
+            try:
+                return str(ipaddress.ip_address(repaired))
+            except ValueError:
+                pass
+            if "/" in repaired:
+                try:
+                    return str(ipaddress.ip_network(repaired, strict=False))
+                except ValueError:
+                    pass
+        if any(ch.isspace() for ch in t):
+            # A phrase can only be a target if it is exactly how the operator
+            # named a host or device earlier: exclusions resolve it by slug,
+            # so the match is still guaranteed to map to an address.
+            return t if slugify(t) in self._known_target_ids() else None
         try:
             return str(ipaddress.ip_address(t))
         except ValueError:
@@ -551,7 +723,9 @@ class Interview:
             m = _WINDOW_RE.match(part)
             if not m:
                 raise AnswerError(
-                    f"cannot read {part!r}; use 'sat,sun 02:00-06:00 America/Chicago'"
+                    f"I couldn't read {part!r}. Write it like this: sat,sun 20:00-23:00 "
+                    "(the days, then the start and finish times — 'sat 8pm to 11pm' "
+                    "works too). Or say 'none' if changes can happen any time."
                 )
             windows.append(
                 {
@@ -566,7 +740,10 @@ class Interview:
         try:
             candidate.ops.maintenance_windows = [MaintenanceWindow(**w) for w in windows]
         except ValidationError as e:
-            raise AnswerError(f"not valid here: {e.errors()[0]['msg']}") from None
+            raise AnswerError(
+                f"I can't use that as it stands ({e.errors()[0]['msg']}). "
+                "Try again, or say 'not sure' to leave it for now."
+            ) from None
         self._commit(candidate)
         self.state.asked.add(key)
         return f"recorded {len(windows)} window(s)"
@@ -580,13 +757,22 @@ class Interview:
             elif tok[:3] in _DAYS:
                 out.append(tok[:3])
             else:
-                raise AnswerError(f"unknown day {tok!r}")
+                raise AnswerError(
+                    f"I don't know a day called {tok!r} — use mon, tue, wed, thu, fri, sat or sun"
+                )
         return list(dict.fromkeys(out))
 
     @staticmethod
     def _clock(text: str) -> str:
-        h, m = text.split(":")
-        return f"{int(h):02d}:{m}"
+        t = text.strip().lower()
+        suffix = ""
+        if t.endswith(("am", "pm")):
+            suffix, t = t[-2:], t[:-2].strip()
+        h, _, m = t.partition(":")
+        hour = int(h)
+        if suffix:  # 12-hour clock: 12am is 00, 12pm is 12; leave 24h values alone
+            hour = hour % 12 + (12 if suffix == "pm" else 0)
+        return f"{hour:02d}:{m or '00'}"
 
     def reopen_gaps(self) -> int:
         """Forget that unknowns were asked, so they are asked again. Returns how many."""
