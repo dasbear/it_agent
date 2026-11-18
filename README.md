@@ -43,6 +43,8 @@ uv run it-agent discover sweep 192.168.1.0/24 --reason "weekly inventory"   # ne
 uv run it-agent discover sweep 192.168.1.0/24 --reason "weekly inventory" --backend nmap   # same sweep via nmap (needs the nmap binary)
 uv run it-agent discover ssh 192.168.1.10 --user itagent --identity env:ssh-pve1 --reason "host facts"   # read-only SSH fact collection
 uv run it-agent discover proxmox 192.168.1.10 --token-id itagent@pve!agent --identity env:pve1 --reason "cluster inventory"   # read-only Proxmox API collection
+uv run it-agent discover unifi 192.168.1.1 --user admin --identity env:unifi-udm --reason "network picture"   # UniFi devices + clients
+uv run it-agent discover npm 192.168.1.5 --user admin@example.com --identity env:npm-admin --reason "proxy picture"   # NPM proxy hosts (HTTPS; --allow-http opts in)
 uv run it-agent discover diff        # what the sweep found vs what the profile says
 uv run it-agent discover drift       # what changed since the previous sweep of the same range
 ```
@@ -153,6 +155,33 @@ verification entirely; it is off by default, prints a loud warning,
 and is recorded in the audit log and the inventory. Prefer
 `--ca-file`, and use a dedicated least-privilege token (read-only
 role) for the agent.
+
+## UniFi and Nginx Proxy Manager connectors
+
+`discover unifi` and `discover npm` collect from the lab's UniFi Dream
+Machine Pro (UniFi OS) and Nginx Proxy Manager, both Tier 0 through the
+gate like SSH. Each login is a single auth exchange — a `POST` that
+trades the password for a session (UniFi cookie + CSRF token, NPM
+bearer token) — after which every data request is a `GET` on a fixed
+allowlist; the UniFi session is logged out at the end. Unlike SSH, the
+`env:` handle here resolves to the password itself:
+
+```bash
+export IT_AGENT_SECRET_UNIFI_UDM='…'        # the UniFi password
+export IT_AGENT_SECRET_NPM_ADMIN='…'        # the NPM password
+```
+
+Passwords, session cookies, CSRF tokens and bearer tokens are never
+printed, logged or stored: error messages carry a status and fixed
+text, never a response body. Redirects are refused, so a session is
+never forwarded to another origin. TLS is verified by default
+(`--ca-file` for a private CA); `--allow-insecure-tls` disables
+verification, warns loudly, and is recorded in the audit log and the
+inventory row. NPM is HTTPS by default — plain HTTP needs the explicit
+`--allow-http` flag (also warned and recorded); asking for port 81
+alone never downgrades. Facts land in the inventory (`unifi_*`,
+`npm_*` tables); disagreements with the sweep or profile are printed
+as conflicts, never silently overwritten.
 
 ## Development
 

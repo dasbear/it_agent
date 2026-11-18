@@ -36,7 +36,7 @@ Eventual customer: SMB.
       per sweep; excluded addresses are enforced via `--exclude` and by
       post-filtering. The stdlib backend remains the default fallback and
       needs no nmap binary.
-- [ ] Connectors: SSH (Linux, read-only), Proxmox API, firewall/router API,
+- [x] Connectors: SSH (Linux, read-only), Proxmox API, firewall/router API,
       reverse proxy
       SSH is done: `it-agent discover ssh` (Tier 0, through the gate) collects
       hostname, OS, kernel and uptime with a fixed allowlist of read-only
@@ -44,8 +44,7 @@ Eventual customer: SMB.
       resolved from a secrets handle (`env:` backend for the lab, see
       docs/IDEAS.md), host keys verified strictly against known_hosts, facts
       recorded in the inventory, disagreements with the sweep/profile
-      surfaced as conflicts. Proxmox API, firewall/router and reverse proxy
-      connectors are still to do.
+      surfaced as conflicts.
       Proxmox is done: `it-agent discover proxmox` (Tier 0, through the gate)
       collects version, nodes, VMs, LXCs and storages with a fixed GET-only
       endpoint allowlist — no user-supplied endpoints, API-returned node
@@ -55,8 +54,20 @@ Eventual customer: SMB.
       verified by default with a `--ca-file` option for self-signed homelab
       certs (an explicit `--allow-insecure-tls` opt-in is audited), facts
       recorded in the inventory, disagreements with the sweep/profile
-      surfaced as conflicts. Firewall/router and reverse proxy connectors
-      are still to do.
+      surfaced as conflicts.
+      UniFi (firewall/router) and Nginx Proxy Manager (reverse proxy) are
+      done: `it-agent discover unifi` and
+      `it-agent discover npm` (both Tier 0, through the gate). Each login
+      is a single auth-exchange POST (UniFi session cookie + CSRF token;
+      NPM bearer token); every data request is a GET on a fixed allowlist.
+      Passwords resolve from `env:` handles (the value is the password
+      itself here, not a key path) and never reach output, audit or the
+      inventory; redirects are refused; TLS is verified by default with
+      `--ca-file` and a warned, recorded `--allow-insecure-tls` opt-in;
+      NPM is HTTPS by default and plain HTTP needs the recorded
+      `--allow-http` opt-in. Facts land in the inventory (`unifi_*`,
+      `npm_*` tables); disagreements surface as conflicts. With SSH,
+      Proxmox, UniFi and NPM all landed, this box is ticked.
 - [x] Asset inventory (SQLite) and reconcile against profile: unlisted devices, listed-but-silent
       systems, risky services (`discover list|diff`, and merged into `report`)
 - [x] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile

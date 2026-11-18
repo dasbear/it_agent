@@ -18,9 +18,12 @@ import sys
 from pathlib import Path
 
 from it_agent.audit import AuditLog
+from it_agent.connectors.npm import NpmCollector
 from it_agent.connectors.proxmox import PveCollector, SystemPveTransport
 from it_agent.connectors.ssh import SshCollector, SystemSshRunner
 from it_agent.connectors.tools import connector_registry
+from it_agent.connectors.unifi import UnifiCollector
+from it_agent.connectors.web import UrllibRunner
 from it_agent.discovery import (
     Exclusions,
     Inventory,
@@ -366,6 +369,216 @@ def _discover_proxmox(
     return EXIT_OK
 
 
+def _kill_switch_refusal(
+    args: argparse.Namespace, audit: AuditLog, ks: KillSwitch, action: str
+) -> int | None:
+    """Refuse a connector run while the kill switch is engaged.
+
+    The gate only enforces the kill switch for tier 1+, but a frozen agent
+    does not open new connections either: refuse here, audited, before any
+    transport exists. Returns the exit code, or None to carry on.
+    """
+    if not ks.engaged():
+        return None
+    audit.append(
+        actor=_operator(),
+        action=action,
+        tier=0,
+        target=args.target,
+        reason=args.reason,
+        result="denied:kill_switch",
+        details={"message": "kill switch is engaged"},
+    )
+    print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+    return EXIT_DENIED
+
+
+def _discover_unifi(
+    args: argparse.Namespace, home: Path, scope: Scope, audit: AuditLog, ks: KillSwitch
+) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        profile = store.load()
+    except ProfileError as e:
+        print(f"discover: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    who = _operator()
+    refused = _kill_switch_refusal(args, audit, ks, "unifi_collect")
+    if refused is not None:
+        return refused
+    if args.allow_insecure_tls:
+        print(
+            "WARNING: TLS verification is DISABLED for this UniFi connection "
+            "(--allow-insecure-tls); the password and session could be intercepted",
+            file=sys.stderr,
+        )
+    collector = UnifiCollector(UrllibRunner(), default_secrets())
+    with Inventory(home / "inventory.db") as inv:
+        gate = Gate(
+            connector_registry(scope, profile, inv, None, who, unifi_collector=collector),
+            scope,
+            audit,
+            killswitch=ks,
+        )
+        res = gate.call(
+            "unifi_collect",
+            actor=who,
+            target=args.target,
+            reason=args.reason,
+            user=args.user,
+            identity=args.identity,
+            port=args.port,
+            site=args.site,
+            ca_file=args.ca_file or "",
+            allow_insecure_tls=args.allow_insecure_tls,
+            allow_unresolved=args.allow_unresolved,
+        )
+    if not res.ok:
+        print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+        if res.outcome == "denied":
+            return EXIT_DENIED
+        refused = ("UnifiRefused", "ApiRefused", "SecretError")
+        return EXIT_ERROR if res.code in refused else EXIT_TOOL_ERROR
+    facts = res.value
+    if args.format == "json":
+        print(
+            json.dumps(
+                {
+                    "target": facts.target,
+                    "site": facts.site,
+                    "user": facts.user,
+                    "devices": [vars(d) for d in facts.devices],
+                    "clients": [vars(c) for c in facts.clients],
+                    "health": list(facts.health),
+                    "failures": list(facts.failures),
+                    "dropped": facts.dropped,
+                    "insecure_tls": facts.insecure_tls,
+                    "conflicts": list(facts.conflicts),
+                },
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    health = ", ".join(facts.health) or "-"
+    print(
+        f"unifi {facts.target} site {clean(facts.site)}: {len(facts.devices)} device(s), "
+        f"{len(facts.clients)} client(s), health {clean(health)}"
+    )
+    for d in facts.devices:
+        print(
+            f"DEVICE  {d.ip or '-'}  mac {d.mac or '-'}  name {clean(d.name or '-')}  "
+            f"model {clean(d.model or '-')}  version {clean(d.version or '-')}"
+        )
+    if facts.failures:
+        print(f"endpoints failed: {', '.join(facts.failures)}")
+    if facts.dropped:
+        print(f"entries dropped as unusable: {facts.dropped}")
+    for conflict in facts.conflicts:
+        print(f"CONFLICT  {clean(conflict)}")
+    print("facts recorded in the inventory")
+    return EXIT_OK
+
+
+def _discover_npm(
+    args: argparse.Namespace, home: Path, scope: Scope, audit: AuditLog, ks: KillSwitch
+) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        profile = store.load()
+    except ProfileError as e:
+        print(f"discover: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    who = _operator()
+    refused = _kill_switch_refusal(args, audit, ks, "npm_collect")
+    if refused is not None:
+        return refused
+    if args.allow_http:
+        print(
+            "WARNING: plain HTTP for this NPM connection (--allow-http); "
+            "the secret and token travel unencrypted",
+            file=sys.stderr,
+        )
+    if args.allow_insecure_tls:
+        print(
+            "WARNING: TLS verification is DISABLED for this NPM connection "
+            "(--allow-insecure-tls); the secret and token could be intercepted",
+            file=sys.stderr,
+        )
+    collector = NpmCollector(UrllibRunner(), default_secrets())
+    with Inventory(home / "inventory.db") as inv:
+        gate = Gate(
+            connector_registry(scope, profile, inv, None, who, npm_collector=collector),
+            scope,
+            audit,
+            killswitch=ks,
+        )
+        res = gate.call(
+            "npm_collect",
+            actor=who,
+            target=args.target,
+            reason=args.reason,
+            user=args.user,
+            identity=args.identity,
+            port=args.port,
+            allow_http=args.allow_http,
+            ca_file=args.ca_file or "",
+            allow_insecure_tls=args.allow_insecure_tls,
+            allow_unresolved=args.allow_unresolved,
+        )
+    if not res.ok:
+        print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+        if res.outcome == "denied":
+            return EXIT_DENIED
+        refused = ("NpmRefused", "ApiRefused", "SecretError")
+        return EXIT_ERROR if res.code in refused else EXIT_TOOL_ERROR
+    facts = res.value
+    if args.format == "json":
+        print(
+            json.dumps(
+                {
+                    "target": facts.target,
+                    "user": facts.user,
+                    "allow_http": facts.allow_http,
+                    "proxy_hosts": [
+                        {**vars(h), "domains": list(h.domains)} for h in facts.proxy_hosts
+                    ],
+                    "redirection_hosts": [
+                        {**vars(h), "domains": list(h.domains)} for h in facts.redirection_hosts
+                    ],
+                    "dead_hosts": [
+                        {**vars(h), "domains": list(h.domains)} for h in facts.dead_hosts
+                    ],
+                    "failures": list(facts.failures),
+                    "dropped": facts.dropped,
+                    "insecure_tls": facts.insecure_tls,
+                    "conflicts": list(facts.conflicts),
+                },
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    print(
+        f"npm {facts.target}: {len(facts.proxy_hosts)} proxy host(s), "
+        f"{len(facts.redirection_hosts)} redirection host(s), "
+        f"{len(facts.dead_hosts)} dead host(s)"
+    )
+    for h in facts.proxy_hosts:
+        state = "enabled" if h.enabled else "disabled"
+        cert = f"cert {h.certificate_id}" if h.certificate_id else "no cert"
+        print(
+            f"PROXY  {clean(', '.join(h.domains))}  -> {clean(h.forward_host or '-')}:"
+            f"{h.forward_port or '-'}  {state}, {cert}"
+        )
+    if facts.failures:
+        print(f"endpoints failed: {', '.join(facts.failures)}")
+    if facts.dropped:
+        print(f"entries dropped as unusable: {facts.dropped}")
+    for conflict in facts.conflicts:
+        print(f"CONFLICT  {clean(conflict)}")
+    print("facts recorded in the inventory")
+    return EXIT_OK
+
+
 def _discover_read(args: argparse.Namespace, home: Path) -> int:
     store = ProfileStore(args.profile or home / "profile")
     try:
@@ -614,7 +827,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="connect even if some off-limits entries could not be mapped to addresses",
     )
-
     px = dsub.add_parser("proxmox", help="collect read-only facts from a Proxmox VE API")
     px.add_argument("target", help="IP address or hostname, inside the scope")
     px.add_argument(
@@ -641,6 +853,62 @@ def build_parser() -> argparse.ArgumentParser:
     px.add_argument("--profile", help="profile directory (default: <home>/profile)")
     px.add_argument("--format", choices=("text", "json"), default="text")
     px.add_argument(
+        "--allow-unresolved",
+        action="store_true",
+        help="connect even if some off-limits entries could not be mapped to addresses",
+    )
+
+    un = dsub.add_parser("unifi", help="collect devices and clients from a UniFi OS device")
+    un.add_argument("target", help="IP address or hostname, inside the scope")
+    un.add_argument("--user", required=True, help="UniFi login name or email")
+    un.add_argument(
+        "--identity",
+        required=True,
+        help="secrets handle for the password, e.g. env:unifi-udm (never the password itself)",
+    )
+    un.add_argument("--port", type=int, default=443)
+    un.add_argument("--site", default="default", help="UniFi site name (default: default)")
+    un.add_argument("--ca-file", help="CA bundle to verify the device certificate against")
+    un.add_argument(
+        "--allow-insecure-tls",
+        action="store_true",
+        help="DANGER: do not verify the TLS certificate (recorded in the audit log)",
+    )
+    un.add_argument("--reason", required=True)
+    un.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    un.add_argument("--format", choices=("text", "json"), default="text")
+    un.add_argument(
+        "--allow-unresolved",
+        action="store_true",
+        help="connect even if some off-limits entries could not be mapped to addresses",
+    )
+    nm = dsub.add_parser("npm", help="collect proxy hosts from Nginx Proxy Manager")
+    nm.add_argument("target", help="IP address or hostname, inside the scope")
+    nm.add_argument("--user", required=True, help="NPM login identity (email)")
+    nm.add_argument(
+        "--identity",
+        required=True,
+        help="secrets handle for the password, e.g. env:npm-admin (never the password itself)",
+    )
+    nm.add_argument(
+        "--port", type=int, default=0, help="port (default: 443, or 81 with --allow-http)"
+    )
+    nm.add_argument(
+        "--allow-http",
+        action="store_true",
+        help="DANGER: use plain HTTP; the secret and token travel unencrypted "
+        "(recorded in the audit log)",
+    )
+    nm.add_argument("--ca-file", help="CA bundle to verify the server certificate against")
+    nm.add_argument(
+        "--allow-insecure-tls",
+        action="store_true",
+        help="DANGER: do not verify the TLS certificate (recorded in the audit log)",
+    )
+    nm.add_argument("--reason", required=True)
+    nm.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    nm.add_argument("--format", choices=("text", "json"), default="text")
+    nm.add_argument(
         "--allow-unresolved",
         action="store_true",
         help="connect even if some off-limits entries could not be mapped to addresses",
@@ -724,7 +992,13 @@ def main(argv: list[str] | None = None) -> int:
             return _report(args, home, audit)
         if args.cmd == "discover" and args.discover_cmd == "drift":
             return _discover_drift(args, home)
-        if args.cmd == "discover" and args.discover_cmd not in ("sweep", "ssh", "proxmox"):
+        if args.cmd == "discover" and args.discover_cmd not in (
+            "sweep",
+            "ssh",
+            "proxmox",
+            "unifi",
+            "npm",
+        ):
             return _discover_read(args, home)
 
         scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
@@ -748,6 +1022,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "discover" and args.discover_cmd == "proxmox":
             return _discover_proxmox(args, home, scope, audit, ks)
+
+        if args.cmd == "discover" and args.discover_cmd == "unifi":
+            return _discover_unifi(args, home, scope, audit, ks)
+
+        if args.cmd == "discover" and args.discover_cmd == "npm":
+            return _discover_npm(args, home, scope, audit, ks)
 
         if args.cmd == "discover":
             return _discover_sweep(args, home, scope, audit, ks)
