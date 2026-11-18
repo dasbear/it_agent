@@ -51,9 +51,9 @@ def test_resume_does_not_repeat_answered_or_unknown_questions(env):
         return "q"
 
     run_session(store, state, audit, "t", ask_input, lambda _: None)
-    assert "organisation or household" not in prompts[0]  # '?' on org.name is remembered
+    assert "name of your business" not in prompts[0]  # '?' on org.name is remembered
     assert "how many people" not in prompts[0]  # answered
-    assert "sites or locations" in prompts[0]
+    assert "What places do you have" in prompts[0]
 
 
 def test_eof_behaves_like_quit(env):
@@ -87,7 +87,7 @@ def test_bad_answer_reprompts_and_help_why_do_not_count(env):
         say,
     )
     text = "\n".join(lines)
-    assert "whole number" in text and "q = save and quit" in text
+    assert "just a number" in text and "saves what you've said and stops" in text
     assert store.load().org.user_count.value == 7
 
 
@@ -95,7 +95,7 @@ def test_full_run_completes_with_one_commit_per_changed_section(env):
     store, state, audit = env
 
     def ask_input(prompt):
-        if "organisation or household" in prompt:
+        if "name of your business" in prompt:
             return "Lab"
         if "Do you have backups" in prompt:
             return "no"
@@ -117,7 +117,7 @@ def test_cli_interview_and_status(tmp_path, monkeypatch, capsys):
     assert "2 answer(s)" in capsys.readouterr().out
     assert main(["interview", "--status"]) == 0
     status = capsys.readouterr().out
-    assert "profile facts known: 2/" in status and "sites or locations" in status
+    assert "profile facts known: 2/" in status and "What places do you have" in status
     assert main(["audit", "verify"]) == 0
 
 
@@ -146,7 +146,7 @@ def test_revisit_reasks_unknowns_and_open_choice_hint_is_shown(env):
 
     run_session(store, state, audit, "t", ask_input, say, revisit=True)
     assert "Re-asking 1 question(s)" in "\n".join(lines)
-    assert "organisation or household" in prompts[0]
+    assert "name of your business" in prompts[0]
 
     prompts.clear()
     # walk to the email provider question; its hint must say free text is welcome
@@ -154,12 +154,12 @@ def test_revisit_reasks_unknowns_and_open_choice_hint_is_shown(env):
 
     def walk(prompt):
         prompts.append(prompt)
-        if "Who hosts your email" in prompt:
+        if "get your email from" in prompt:
             return "q"
         return next(answers, "skip")
 
     run_session(store, state, audit, "t", walk, lambda _: None)
-    email = next(p for p in prompts if "Who hosts your email" in p)
+    email = next(p for p in prompts if "get your email from" in p)
     assert "or type your own" in email and "google" in email
 
 

@@ -18,8 +18,10 @@ from it_agent.profile import ProfileStore
 
 _QUIT = {"q", "quit", "exit"}
 _HELP = (
-    "  answer normally | ? = don't know | skip = ask later | n/a or none = doesn't apply\n"
-    "  why = explain the question | q = save and quit"
+    "  Just answer in your own words. If you don't know, say 'not sure' — that's\n"
+    "  always fine, and we'll come back to it another day. 'skip' also moves on,\n"
+    "  'none' or 'n/a' means something doesn't apply to you, 'why' explains the\n"
+    "  question in more detail, and 'q' saves what you've said and stops."
 )
 
 
@@ -67,7 +69,11 @@ def run_session(
         iv.changed = False
         result.saved_commits += 1
 
-    say("IT_Agent interview. Type 'help' for commands.")
+    say(
+        "Let's go through some questions about your network. There are no wrong "
+        "answers — if you don't know something, just say 'not sure' and we'll "
+        "move on. Type 'help' at any time for a reminder of the options."
+    )
     try:
         while True:
             ask = iv.next()
