@@ -4,6 +4,7 @@
 here so no test module imports helpers from another test module.
 """
 
+from it_agent.connectors.proxmox import PveResponse
 from it_agent.connectors.ssh import COMMANDS, SshOutput
 from it_agent.discovery.sweep import SweepResult
 from it_agent.profile import Profile
@@ -108,11 +109,118 @@ class FakeSshRunner:
         return [c["argv"] for c in self.calls]
 
 
+def _pve_json(data):
+    import json as _json
+
+    return PveResponse(200, _json.dumps({"data": data}).encode())
+
+
+def good_pve_responses():
+    """Canned successful Proxmox API responses for the whole allowlist."""
+    return {
+        "/version": _pve_json({"version": "8.2.2", "release": "8.2", "repoid": "abc123"}),
+        "/nodes": _pve_json(
+            [
+                {
+                    "node": "pve1",
+                    "status": "online",
+                    "cpu": 0.05,
+                    "maxcpu": 8,
+                    "mem": 1024,
+                    "maxmem": 8192,
+                    "uptime": 12345,
+                    "level": "",
+                }
+            ]
+        ),
+        "/cluster/resources": _pve_json(
+            [
+                {"type": "node", "node": "pve1", "status": "online"},
+                {
+                    "type": "qemu",
+                    "node": "pve1",
+                    "vmid": 100,
+                    "name": "web",
+                    "status": "running",
+                },
+                {
+                    "type": "lxc",
+                    "node": "pve1",
+                    "vmid": 101,
+                    "name": "db",
+                    "status": "running",
+                },
+                {"type": "storage", "node": "pve1", "storage": "local", "status": "available"},
+            ]
+        ),
+        "/nodes/pve1/status": _pve_json({"uptime": 12345, "kversion": "Linux 6.8"}),
+        "/nodes/pve1/storage": _pve_json(
+            [
+                {
+                    "storage": "local",
+                    "type": "dir",
+                    "active": 1,
+                    "enabled": 1,
+                    "avail": 500,
+                    "total": 1000,
+                }
+            ]
+        ),
+    }
+
+
+class FakePveTransport:
+    """A scripted Proxmox HTTP transport. Records every call so tests can
+    prove what was NOT requested.
+
+    ``responses`` maps API path -> PveResponse (unknown paths get a 404).
+    ``raises`` maps API path -> exception instance to raise for that path.
+    """
+
+    def __init__(self, responses=None, raises=None):
+        self.responses = responses if responses is not None else good_pve_responses()
+        self.raises = raises or {}
+        self.calls: list[dict] = []
+
+    def get(
+        self,
+        path,
+        *,
+        host,
+        port,
+        token_id,
+        token_secret,
+        ca_file,
+        allow_insecure_tls,
+        timeout,
+    ):
+        self.calls.append(
+            {
+                "path": path,
+                "host": host,
+                "port": port,
+                "token_id": token_id,
+                "token_secret": token_secret,
+                "ca_file": ca_file,
+                "allow_insecure_tls": allow_insecure_tls,
+                "timeout": timeout,
+            }
+        )
+        if path in self.raises:
+            raise self.raises[path]
+        return self.responses.get(path, PveResponse(404, b"{}"))
+
+    def paths(self):
+        return [c["path"] for c in self.calls]
+
+
 __all__ = [
     "NET",
     "OK",
     "FakeNet",
+    "FakePveTransport",
     "FakeSshRunner",
+    "good_pve_responses",
     "f",
     "good_ssh_responses",
     "profile_with",
