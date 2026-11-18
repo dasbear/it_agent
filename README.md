@@ -13,6 +13,7 @@ eventual target customer is the small/medium business (SMB).
 - `docs/PRD.md` — problem, users, scope in/out, trust model
 - `docs/ROADMAP.md` — phased plan with exit criteria
 - `docs/IDEAS.md` — feature brainstorm and open questions
+- `docs/decisions/` — architecture decision records (0001: scanning and CMDB — build vs use existing tools)
 
 ## Stack
 
