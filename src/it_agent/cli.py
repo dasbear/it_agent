@@ -101,6 +101,21 @@ def _discover_sweep(
         print(f"discover: {e}", file=sys.stderr)
         return EXIT_ERROR
     who = _operator()
+    if args.backend == "nmap" and ks.engaged():
+        # The gate only enforces the kill switch for tier 1+, but a frozen
+        # agent does not launch an external scanner either: refuse here,
+        # audited, before any runner exists (same rule as discover ssh).
+        audit.append(
+            actor=who,
+            action="net_sweep",
+            tier=0,
+            target=args.target,
+            reason=args.reason,
+            result="denied:kill_switch",
+            details={"message": "kill switch is engaged", "backend": "nmap"},
+        )
+        print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+        return EXIT_DENIED
     with Inventory(home / "inventory.db") as inv:
         gate = Gate(
             discovery_registry(scope, inv, exclusions, SystemProber(), who),
@@ -117,6 +132,7 @@ def _discover_sweep(
             max_hosts=args.max_hosts,
             resolve_names=args.resolve_names,
             allow_unresolved=args.allow_unresolved,
+            backend=args.backend,
         )
     if res.ok:
         print(res.value)
@@ -427,6 +443,12 @@ def build_parser() -> argparse.ArgumentParser:
     sw.add_argument("--reason", required=True)
     sw.add_argument("--profile", help="profile directory (default: <home>/profile)")
     sw.add_argument("--ports", help="comma separated TCP ports (default: a short common list)")
+    sw.add_argument(
+        "--backend",
+        choices=("stdlib", "nmap"),
+        default="stdlib",
+        help="probe backend (default: stdlib; nmap needs the nmap binary installed)",
+    )
     sw.add_argument("--max-hosts", type=int, default=512)
     sw.add_argument("--resolve-names", action="store_true", help="reverse DNS for live hosts")
     sw.add_argument(

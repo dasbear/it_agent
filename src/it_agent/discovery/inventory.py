@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS sweeps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
     ports TEXT NOT NULL, probed INTEGER NOT NULL, up INTEGER NOT NULL,
-    skipped_off_limits INTEGER NOT NULL, skipped_scope INTEGER NOT NULL
+    skipped_off_limits INTEGER NOT NULL, skipped_scope INTEGER NOT NULL,
+    backend TEXT NOT NULL DEFAULT 'stdlib'
 );
 CREATE TABLE IF NOT EXISTS sightings (
     sweep_id INTEGER NOT NULL REFERENCES sweeps(id),
@@ -75,6 +76,9 @@ class SweepRecord:
     # of two sweeps' probed lists, so it needs the lists, not just the counts.
     ports: tuple[int, ...] = ()
     skipped_scope: int = 0
+    # Which probe backend produced the sweep. Sweeps recorded before the
+    # column existed read back as "stdlib", the only backend there was.
+    backend: str = "stdlib"
 
 
 class Inventory:
@@ -82,6 +86,13 @@ class Inventory:
         self._db = sqlite3.connect(str(path))
         self._db.row_factory = sqlite3.Row
         self._db.executescript(_SCHEMA)
+        # Databases created before the backend column existed: add it.
+        # Existing rows get the default, which is correct — stdlib was
+        # the only backend when they were recorded.
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(sweeps)")}
+        if "backend" not in cols:
+            self._db.execute("ALTER TABLE sweeps ADD COLUMN backend TEXT NOT NULL DEFAULT 'stdlib'")
+            self._db.commit()
 
     def close(self) -> None:
         self._db.close()
@@ -96,7 +107,7 @@ class Inventory:
         with self._db:
             cur = self._db.execute(
                 "INSERT INTO sweeps (ts, target, actor, ports, probed, up, skipped_off_limits,"
-                " skipped_scope) VALUES (?,?,?,?,?,?,?,?)",
+                " skipped_scope, backend) VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     datetime.now(UTC).isoformat(timespec="seconds"),
                     result.target,
@@ -106,6 +117,7 @@ class Inventory:
                     len(result.sightings),
                     result.skipped_off_limits,
                     result.skipped_scope,
+                    result.backend,
                 ),
             )
             sweep_id = int(cur.lastrowid or 0)
@@ -151,6 +163,7 @@ class Inventory:
             skipped_off_limits=row["skipped_off_limits"],
             ports=tuple(json.loads(row["ports"])),
             skipped_scope=row["skipped_scope"],
+            backend=row["backend"] if "backend" in row.keys() else "stdlib",
         )
 
     def skipped(self, sweep_id: int) -> dict[str, str]:

@@ -29,6 +29,13 @@ Eventual customer: SMB.
 ## Phase 2 — Discovery, read-only (2–3 wks)
 - [x] Network sweep within scope (ping, TCP connect, ARP table; stdlib only, nmap can plug in later):
       `it-agent discover sweep`; honours the profile's off-limits list and refuses if it can't
+      Nmap backend is done (decision 0001): `it-agent discover sweep --backend nmap`
+      runs a fixed connect scan (`-sT`, no UDP/OS-detection/scripts, no option
+      passthrough) through the same gate and range partitioning, parses the
+      XML as untrusted data into the same sightings, and records the backend
+      per sweep; excluded addresses are enforced via `--exclude` and by
+      post-filtering. The stdlib backend remains the default fallback and
+      needs no nmap binary.
 - [ ] Connectors: SSH (Linux, read-only), Proxmox API, firewall/router API,
       reverse proxy
       SSH is done: `it-agent discover ssh` (Tier 0, through the gate) collects
