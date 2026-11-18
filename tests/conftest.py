@@ -4,6 +4,7 @@
 here so no test module imports helpers from another test module.
 """
 
+from it_agent.connectors.ssh import COMMANDS, SshOutput
 from it_agent.discovery.sweep import SweepResult
 from it_agent.profile import Profile
 from it_agent.scope import parse_scope
@@ -65,4 +66,56 @@ class FakeNet:
         return {ip for ip in self.pinged} | {ip for ip, _ in self.tcp}
 
 
-__all__ = ["NET", "OK", "FakeNet", "f", "profile_with", "result_of", "scope"]
+def good_ssh_responses(
+    hostname=b"pve1\n",
+    os_release=b'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nNAME="Debian GNU/Linux"\n',
+    uname=b"Linux 6.8.0-31-generic x86_64\n",
+    uptime=b"123456.78 98765.43\n",
+):
+    """Canned successful outputs for the whole SSH allowlist."""
+    return {
+        COMMANDS["hostname"]: SshOutput(0, hostname),
+        COMMANDS["os_release"]: SshOutput(0, os_release),
+        COMMANDS["uname"]: SshOutput(0, uname),
+        COMMANDS["uptime"]: SshOutput(0, uptime),
+    }
+
+
+class FakeSshRunner:
+    """A scripted SSH transport. Records every call so tests can prove what was NOT run."""
+
+    def __init__(self, responses=None, raises=None):
+        self.responses = responses if responses is not None else good_ssh_responses()
+        self.raises = raises
+        self.calls: list[dict] = []
+
+    def run(self, *, host, user, port, identity_file, argv, timeout):
+        self.calls.append(
+            {
+                "host": host,
+                "user": user,
+                "port": port,
+                "identity_file": identity_file,
+                "argv": argv,
+                "timeout": timeout,
+            }
+        )
+        if self.raises is not None:
+            raise self.raises
+        return self.responses.get(argv, SshOutput(0, b"", b""))
+
+    def argvs(self):
+        return [c["argv"] for c in self.calls]
+
+
+__all__ = [
+    "NET",
+    "OK",
+    "FakeNet",
+    "FakeSshRunner",
+    "f",
+    "good_ssh_responses",
+    "profile_with",
+    "result_of",
+    "scope",
+]

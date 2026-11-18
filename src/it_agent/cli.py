@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import sqlite3
 import sys
 from pathlib import Path
 
 from it_agent.audit import AuditLog
+from it_agent.connectors.ssh import SshCollector, SystemSshRunner
+from it_agent.connectors.tools import connector_registry
 from it_agent.discovery import (
     Exclusions,
     Inventory,
@@ -35,6 +38,7 @@ from it_agent.profile import ProfileError, ProfileStore
 from it_agent.report import build_report, render_json, render_text
 from it_agent.report.render import clean
 from it_agent.scope import Scope, ScopeError, load_scope
+from it_agent.secrets import default_secrets
 from it_agent.tools.builtin import registry
 
 EXIT_OK, EXIT_ERROR, EXIT_DENIED, EXIT_TOOL_ERROR = 0, 1, 3, 4
@@ -122,6 +126,94 @@ def _discover_sweep(
     if res.outcome == "denied":
         return EXIT_DENIED
     return EXIT_ERROR if res.code == "SweepRefused" else EXIT_TOOL_ERROR
+
+
+def _discover_ssh(
+    args: argparse.Namespace, home: Path, scope: Scope, audit: AuditLog, ks: KillSwitch
+) -> int:
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        profile = store.load()
+    except ProfileError as e:
+        print(f"discover: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    who = _operator()
+    if ks.engaged():
+        # The gate only enforces the kill switch for tier 1+, but a frozen
+        # agent does not open new connections either: refuse here, audited,
+        # before any transport exists.
+        audit.append(
+            actor=who,
+            action="ssh_collect",
+            tier=0,
+            target=args.target,
+            reason=args.reason,
+            result="denied:kill_switch",
+            details={"message": "kill switch is engaged"},
+        )
+        print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+        return EXIT_DENIED
+    collector = SshCollector(SystemSshRunner(), default_secrets())
+    with Inventory(home / "inventory.db") as inv:
+        gate = Gate(
+            connector_registry(scope, profile, inv, collector, who),
+            scope,
+            audit,
+            killswitch=ks,
+        )
+        res = gate.call(
+            "ssh_collect",
+            actor=who,
+            target=args.target,
+            reason=args.reason,
+            user=args.user,
+            identity=args.identity,
+            port=args.port,
+            allow_unresolved=args.allow_unresolved,
+        )
+    if not res.ok:
+        print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+        if res.outcome == "denied":
+            return EXIT_DENIED
+        return EXIT_ERROR if res.code in ("SshRefused", "SecretError") else EXIT_TOOL_ERROR
+    facts = res.value
+    if args.format == "json":
+        print(
+            json.dumps(
+                {
+                    "target": facts.target,
+                    "user": facts.user,
+                    "hostname": facts.hostname,
+                    "os": facts.os,
+                    "kernel": facts.kernel,
+                    "arch": facts.arch,
+                    "uptime_seconds": facts.uptime_seconds,
+                    "failures": list(facts.failures),
+                    "truncated": list(facts.truncated),
+                    "conflicts": list(facts.conflicts),
+                },
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    uptime = "-"
+    if facts.uptime_seconds is not None:
+        d, rem = divmod(facts.uptime_seconds, 86400)
+        h, rem = divmod(rem, 3600)
+        uptime = f"{d}d {h}h {rem // 60}m" if d else f"{h}h {rem // 60}m"
+    print(
+        f"ssh {facts.target} as {clean(facts.user)}: hostname {clean(facts.hostname or '-')}, "
+        f"os {clean(facts.os or '-')}, kernel {clean(facts.kernel or '-')}, "
+        f"arch {clean(facts.arch or '-')}, uptime {uptime}"
+    )
+    if facts.failures:
+        print(f"commands failed: {', '.join(facts.failures)}")
+    if facts.truncated:
+        print(f"output truncated: {', '.join(facts.truncated)}")
+    for conflict in facts.conflicts:
+        print(f"CONFLICT  {clean(conflict)}")
+    print("host facts recorded in the inventory")
+    return EXIT_OK
 
 
 def _discover_read(args: argparse.Namespace, home: Path) -> int:
@@ -349,6 +441,23 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--profile", help="profile directory (default: <home>/profile)")
     dr.add_argument("--from", dest="from_id", type=int, help="earlier sweep id (with --to)")
     dr.add_argument("--to", dest="to_id", type=int, help="later sweep id (with --from)")
+    sh = dsub.add_parser("ssh", help="collect read-only host facts from one host over SSH")
+    sh.add_argument("target", help="IP address or hostname, inside the scope")
+    sh.add_argument("--user", required=True, help="login name on the host")
+    sh.add_argument(
+        "--identity",
+        required=True,
+        help="secrets handle for the key file, e.g. env:ssh-pve1 (never the key itself)",
+    )
+    sh.add_argument("--port", type=int, default=22)
+    sh.add_argument("--reason", required=True)
+    sh.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    sh.add_argument("--format", choices=("text", "json"), default="text")
+    sh.add_argument(
+        "--allow-unresolved",
+        action="store_true",
+        help="connect even if some off-limits entries could not be mapped to addresses",
+    )
 
     rp = sub.add_parser("report", help="risk and gaps report from the profile")
     rp.add_argument("--profile", help="profile directory (default: <home>/profile)")
@@ -428,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
             return _report(args, home, audit)
         if args.cmd == "discover" and args.discover_cmd == "drift":
             return _discover_drift(args, home)
-        if args.cmd == "discover" and args.discover_cmd != "sweep":
+        if args.cmd == "discover" and args.discover_cmd not in ("sweep", "ssh"):
             return _discover_read(args, home)
 
         scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
@@ -446,6 +555,9 @@ def main(argv: list[str] | None = None) -> int:
             ok = scope.allows(args.target)
             print(f"{args.target}: {'in scope' if ok else 'OUT of scope'}")
             return EXIT_OK if ok else EXIT_DENIED
+
+        if args.cmd == "discover" and args.discover_cmd == "ssh":
+            return _discover_ssh(args, home, scope, audit, ks)
 
         if args.cmd == "discover":
             return _discover_sweep(args, home, scope, audit, ks)
