@@ -23,6 +23,7 @@ class Kind(StrEnum):
     DATE = "date"
     CHOICE = "choice"
     ENTITIES = "entities"  # comma/newline separated names -> new list items
+    TARGETS = "targets"  # like ENTITIES, but every entry must be a network target
     REF = "ref"  # id of an existing entity in ``ref_to``
     WINDOWS = "windows"  # maintenance windows: "sat,sun 02:00-06:00 America/Chicago; ..."
 
