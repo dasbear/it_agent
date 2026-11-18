@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<!-- Built in the exact shape of nmap 7.98 output for two firewalled-but-live
+     hosts. .70 answered ARP (MAC present, as in a privileged local scan) but
+     drops every probed port: filtered/no-response throughout. .71 sent an
+     ICMP admin-prohibited back for every port: a response, so it is alive,
+     but no MAC was captured. Neither shape may be dropped as "dead", and
+     neither may be confused with the -Pn user-set phantom. -->
+<nmaprun scanner="nmap" args="nmap -sT -Pn -T3 --max-retries 1 -oX -" start="1795022428" version="7.98" xmloutputversion="1.05">
+<host starttime="1795022429" endtime="1795022431"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="192.168.1.70" addrtype="ipv4"/>
+<address addr="AA:BB:CC:DD:EE:70" addrtype="mac" vendor="Acme"/>
+<ports><port protocol="tcp" portid="22"><state state="filtered" reason="no-response" reason_ttl="0"/><service name="ssh"/></port>
+<port protocol="tcp" portid="443"><state state="filtered" reason="no-response" reason_ttl="0"/><service name="https"/></port>
+<port protocol="tcp" portid="8006"><state state="filtered" reason="no-response" reason_ttl="0"/><service name="https-alt"/></port>
+</ports>
+</host>
+<host starttime="1795022429" endtime="1795022431"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="192.168.1.71" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="22"><state state="filtered" reason="admin-prohibited" reason_ttl="64"/><service name="ssh"/></port>
+<port protocol="tcp" portid="443"><state state="filtered" reason="admin-prohibited" reason_ttl="64"/><service name="https"/></port>
+<port protocol="tcp" portid="8006"><state state="filtered" reason="admin-prohibited" reason_ttl="64"/><service name="https-alt"/></port>
+</ports>
+</host>
+</nmaprun>

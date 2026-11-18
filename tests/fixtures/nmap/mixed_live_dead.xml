@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<!-- Real nmap 7.98 output, home lab 2026-11-18: live, dead, live interleaved. -->
+<nmaprun scanner="nmap" args="nmap -sT -Pn -T3 --max-retries 1 -oX -" start="1795022428" version="7.98" xmloutputversion="1.05">
+<host starttime="1795022429" endtime="1795022429"><status state="up" reason="user-set" reason_ttl="0" />
+<address addr="192.168.1.21" addrtype="ipv4" />
+<hostnames>
+<hostname name="devbox1.local" type="PTR" />
+</hostnames>
+<ports><port protocol="tcp" portid="21"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ftp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="0" /><service name="ssh" method="table" conf="3" /></port>
+<port protocol="tcp" portid="23"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="telnet" method="table" conf="3" /></port>
+<port protocol="tcp" portid="25"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="smtp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="53"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="domain" method="table" conf="3" /></port>
+<port protocol="tcp" portid="80"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="http" method="table" conf="3" /></port>
+<port protocol="tcp" portid="139"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="netbios-ssn" method="table" conf="3" /></port>
+<port protocol="tcp" portid="443"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="https" method="table" conf="3" /></port>
+<port protocol="tcp" portid="445"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="microsoft-ds" method="table" conf="3" /></port>
+<port protocol="tcp" portid="631"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ipp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="1883"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="mqtt" method="table" conf="3" /></port>
+<port protocol="tcp" portid="3000"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ppp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="3389"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ms-wbt-server" method="table" conf="3" /></port>
+<port protocol="tcp" portid="5000"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="upnp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="5900"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="vnc" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8006"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="wpl-analytics" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8080"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="http-proxy" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8123"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="polipo" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8443"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="https-alt" method="table" conf="3" /></port>
+<port protocol="tcp" portid="9090"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="zeus-admin" method="table" conf="3" /></port>
+<port protocol="tcp" portid="32400"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="plex" method="table" conf="3" /></port>
+</ports>
+<times srtt="193" rttvar="162" to="100000" />
+</host>
+<host starttime="1795022429" endtime="1795022431"><status state="up" reason="user-set" reason_ttl="0" />
+<address addr="192.168.1.50" addrtype="ipv4" />
+<hostnames>
+</hostnames>
+<ports><port protocol="tcp" portid="21"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="ftp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="22"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="ssh" method="table" conf="3" /></port>
+<port protocol="tcp" portid="23"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="telnet" method="table" conf="3" /></port>
+<port protocol="tcp" portid="25"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="smtp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="53"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="domain" method="table" conf="3" /></port>
+<port protocol="tcp" portid="80"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="http" method="table" conf="3" /></port>
+<port protocol="tcp" portid="139"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="netbios-ssn" method="table" conf="3" /></port>
+<port protocol="tcp" portid="443"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="https" method="table" conf="3" /></port>
+<port protocol="tcp" portid="445"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="microsoft-ds" method="table" conf="3" /></port>
+<port protocol="tcp" portid="631"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="ipp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="1883"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="mqtt" method="table" conf="3" /></port>
+<port protocol="tcp" portid="3000"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="ppp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="3389"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="ms-wbt-server" method="table" conf="3" /></port>
+<port protocol="tcp" portid="5000"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="upnp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="5900"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="vnc" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8006"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="wpl-analytics" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8080"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="http-proxy" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8123"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="polipo" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8443"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="https-alt" method="table" conf="3" /></port>
+<port protocol="tcp" portid="9090"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="zeus-admin" method="table" conf="3" /></port>
+<port protocol="tcp" portid="32400"><state state="filtered" reason="no-response" reason_ttl="0" /><service name="plex" method="table" conf="3" /></port>
+</ports>
+</host>
+<host starttime="1795022429" endtime="1795022429"><status state="up" reason="user-set" reason_ttl="0" />
+<address addr="192.168.1.1" addrtype="ipv4" />
+<hostnames>
+<hostname name="unifi.dasbear.local" type="PTR" />
+</hostnames>
+<ports><port protocol="tcp" portid="21"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ftp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="22"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ssh" method="table" conf="3" /></port>
+<port protocol="tcp" portid="23"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="telnet" method="table" conf="3" /></port>
+<port protocol="tcp" portid="25"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="smtp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="53"><state state="open" reason="syn-ack" reason_ttl="0" /><service name="domain" method="table" conf="3" /></port>
+<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="0" /><service name="http" method="table" conf="3" /></port>
+<port protocol="tcp" portid="139"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="netbios-ssn" method="table" conf="3" /></port>
+<port protocol="tcp" portid="443"><state state="open" reason="syn-ack" reason_ttl="0" /><service name="https" method="table" conf="3" /></port>
+<port protocol="tcp" portid="445"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="microsoft-ds" method="table" conf="3" /></port>
+<port protocol="tcp" portid="631"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ipp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="1883"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="mqtt" method="table" conf="3" /></port>
+<port protocol="tcp" portid="3000"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ppp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="3389"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="ms-wbt-server" method="table" conf="3" /></port>
+<port protocol="tcp" portid="5000"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="upnp" method="table" conf="3" /></port>
+<port protocol="tcp" portid="5900"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="vnc" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8006"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="wpl-analytics" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8080"><state state="open" reason="syn-ack" reason_ttl="0" /><service name="http-proxy" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8123"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="polipo" method="table" conf="3" /></port>
+<port protocol="tcp" portid="8443"><state state="open" reason="syn-ack" reason_ttl="0" /><service name="https-alt" method="table" conf="3" /></port>
+<port protocol="tcp" portid="9090"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="zeus-admin" method="table" conf="3" /></port>
+<port protocol="tcp" portid="32400"><state state="closed" reason="conn-refused" reason_ttl="0" /><service name="plex" method="table" conf="3" /></port>
+</ports>
+<times srtt="312" rttvar="127" to="100000" />
+</host>
+</nmaprun>
