@@ -40,11 +40,30 @@ uv run it-agent interview            # build the network profile; q saves and qu
 uv run it-agent interview --status   # completeness, gaps, next question
 uv run it-agent report               # risks and gaps from the profile (--format json)
 uv run it-agent discover sweep 192.168.1.0/24 --reason "weekly inventory"   # needs scope.yaml
+uv run it-agent discover sweep 192.168.1.0/24 --reason "weekly inventory" --backend nmap   # same sweep via nmap (needs the nmap binary)
 uv run it-agent discover ssh 192.168.1.10 --user itagent --identity env:ssh-pve1 --reason "host facts"   # read-only SSH fact collection
 uv run it-agent discover proxmox 192.168.1.10 --token-id itagent@pve!agent --identity env:pve1 --reason "cluster inventory"   # read-only Proxmox API collection
 uv run it-agent discover diff        # what the sweep found vs what the profile says
 uv run it-agent discover drift       # what changed since the previous sweep of the same range
 ```
+
+## Sweep backends
+
+`discover sweep` has two probe backends (decision 0001). The default,
+`--backend stdlib`, probes with ping, a plain TCP connect and the ARP
+table — no dependencies, and it works with no scanner installed. The
+opt-in `--backend nmap` runs the same sweep through nmap: a fixed
+connect-scan (`-sT`) invocation behind the same gate, with the same
+scope, off-limits, port-list and recording rules. There is no way to
+pass extra nmap options through the CLI; excluded addresses are both
+passed to nmap with `--exclude` and filtered out of its output, and
+the XML is treated as untrusted data (size-capped, no DTDs, hostnames
+sanitised before they are stored). Each sweep records which backend
+produced it, and drift compares sweeps by their probed port lists, so
+stdlib and nmap sweeps of the same range can be mixed freely. If nmap
+is not installed, the nmap backend fails with a clear error and the
+stdlib backend is unaffected. While the kill switch is engaged, the
+CLI refuses to launch nmap at all.
 
 ## Drift: what counts as a change
 

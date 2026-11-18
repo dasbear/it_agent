@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" version="7.94">
+<host><status state="up"/>
+<address addr="192.168.1.1" addrtype="ipv4"/>
+<address addr="aa:bb:cc:dd:ee:01" addrtype="mac"/>
+<ports><port protocol="tcp" portid="22"><state state="open"/><service name="ssh"/></port></ports>
+</host>
+<host><status state="up"/>
+<address addr="192.168.1.2" addrtype="ipv4"/>
+<address addr="aa:bb:cc:dd:ee:02" addrtype="mac"/>
+<hostnames><hostname name="nas" type="PTR"/></hostnames>
+<ports><port protocol="tcp" portid="445"><state state="open"/><service name="microsoft-ds"/></port></ports>
+</host>
+</nmaprun>

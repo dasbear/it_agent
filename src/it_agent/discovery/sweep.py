@@ -40,10 +40,18 @@ class Sighting:
     via: tuple[str, ...]  # how we know it is there: ping, tcp, arp
 
 
+BACKEND_STDLIB = "stdlib"
+
+
 @dataclass
 class SweepResult:
     target: str
     ports: tuple[int, ...]
+    # Which probe backend produced this sweep ("stdlib" or "nmap").
+    # Stored per sweep in the inventory (decision 0001): drift compares
+    # sweeps by their probed port lists, not by backend, so mixed-backend
+    # histories stay comparable — but the record of what ran is kept.
+    backend: str = BACKEND_STDLIB
     probed: int = 0
     skipped_scope: int = 0
     skipped_off_limits: int = 0
@@ -69,17 +77,20 @@ def parse_ports(text: str | None) -> tuple[int, ...]:
     return tuple(ports)
 
 
-def sweep(
+def partition_range(
     target: str,
     scope: Scope,
     exclusions: Exclusions,
-    prober: Prober,
-    ports: Sequence[int] = DEFAULT_PORTS,
     max_hosts: int = DEFAULT_MAX_HOSTS,
-    workers: int = 32,
-    resolve_names: bool = False,
     allow_unresolved: bool = False,
-) -> SweepResult:
+) -> tuple[ipaddress.IPv4Network, list[str], list[str], list[str]]:
+    """Split a range into (network, probed, skipped-as-scope, skipped-off-limits).
+
+    Every probe backend (stdlib, nmap) partitions through here, so the
+    scope check, the off-limits list and the size limit are applied
+    identically no matter what does the probing, and the skipped sets a
+    backend records are exactly the addresses it did not probe.
+    """
     try:
         net = ipaddress.ip_network(target, strict=False)
     except ValueError:
@@ -99,21 +110,37 @@ def sweep(
             + "; ".join(exclusions.unresolved)
             + ". Give them an address in the profile, or pass --allow-unresolved."
         )
-
-    result = SweepResult(target=str(net), ports=tuple(ports))
     todo: list[str] = []
     skipped_scope: list[str] = []
     skipped_off_limits: list[str] = []
     for addr in net.hosts() if net.prefixlen < 31 else net:
         ip = str(addr)
         if not scope.allows(ip):
-            result.skipped_scope += 1
             skipped_scope.append(ip)
         elif exclusions.covers(ip):
-            result.skipped_off_limits += 1
             skipped_off_limits.append(ip)
         else:
             todo.append(ip)
+    return net, todo, skipped_scope, skipped_off_limits
+
+
+def sweep(
+    target: str,
+    scope: Scope,
+    exclusions: Exclusions,
+    prober: Prober,
+    ports: Sequence[int] = DEFAULT_PORTS,
+    max_hosts: int = DEFAULT_MAX_HOSTS,
+    workers: int = 32,
+    resolve_names: bool = False,
+    allow_unresolved: bool = False,
+) -> SweepResult:
+    net, todo, skipped_scope, skipped_off_limits = partition_range(
+        target, scope, exclusions, max_hosts, allow_unresolved
+    )
+    result = SweepResult(target=str(net), ports=tuple(ports))
+    result.skipped_scope = len(skipped_scope)
+    result.skipped_off_limits = len(skipped_off_limits)
     result.skipped_scope_ips = tuple(skipped_scope)
     result.skipped_off_limits_ips = tuple(skipped_off_limits)
     result.probed = len(todo)

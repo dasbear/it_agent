@@ -4,6 +4,9 @@
 here so no test module imports helpers from another test module.
 """
 
+from dataclasses import dataclass
+from pathlib import Path
+
 from it_agent.connectors.proxmox import PveResponse
 from it_agent.connectors.ssh import COMMANDS, SshOutput
 from it_agent.discovery.sweep import SweepResult
@@ -214,6 +217,44 @@ class FakePveTransport:
         return [c["path"] for c in self.calls]
 
 
+@dataclass
+class NmapResult:
+    returncode: int = 0
+    stdout: bytes = b""
+    stderr: bytes = b""
+
+
+class FakeNmapRunner:
+    """A scripted nmap transport. Records every call; never runs nmap.
+
+    ``stdout`` is the XML the fake scan "produced" (usually a committed
+    fixture), regardless of the arguments — tests that care about what
+    nmap would really have scanned assert on ``argvs()`` instead, and
+    tests for exclusion post-filtering deliberately return XML that
+    includes hosts nmap should never have probed.
+    """
+
+    def __init__(self, stdout=b"", returncode=0, stderr=b"", raises=None):
+        self.stdout = stdout
+        self.returncode = returncode
+        self.stderr = stderr
+        self.raises = raises
+        self.calls: list[dict] = []
+
+    def run(self, argv, timeout):
+        self.calls.append({"argv": list(argv), "timeout": timeout})
+        if self.raises is not None:
+            raise self.raises
+        return NmapResult(self.returncode, self.stdout, self.stderr)
+
+    def argvs(self):
+        return [c["argv"] for c in self.calls]
+
+
+def nmap_fixture(name: str) -> bytes:
+    return (Path(__file__).parent / "fixtures" / "nmap" / name).read_bytes()
+
+
 __all__ = [
     "NET",
     "OK",
@@ -226,4 +267,7 @@ __all__ = [
     "profile_with",
     "result_of",
     "scope",
+    "FakeNmapRunner",
+    "NmapResult",
+    "nmap_fixture",
 ]
