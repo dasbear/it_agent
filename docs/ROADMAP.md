@@ -37,8 +37,21 @@ Eventual customer: SMB.
       resolved from a secrets handle (`env:` backend for the lab, see
       docs/IDEAS.md), host keys verified strictly against known_hosts, facts
       recorded in the inventory, disagreements with the sweep/profile
-      surfaced as conflicts. Proxmox API, firewall/router and reverse proxy
-      connectors are still to do.
+      surfaced as conflicts.
+      UniFi (firewall/router) and Nginx Proxy Manager (reverse proxy) are
+      done on this branch: `it-agent discover unifi` and
+      `it-agent discover npm` (both Tier 0, through the gate). Each login
+      is a single auth-exchange POST (UniFi session cookie + CSRF token;
+      NPM bearer token); every data request is a GET on a fixed allowlist.
+      Passwords resolve from `env:` handles (the value is the password
+      itself here, not a key path) and never reach output, audit or the
+      inventory; redirects are refused; TLS is verified by default with
+      `--ca-file` and a warned, recorded `--allow-insecure-tls` opt-in;
+      NPM is HTTPS by default and plain HTTP needs the recorded
+      `--allow-http` opt-in. Facts land in the inventory (`unifi_*`,
+      `npm_*` tables); disagreements surface as conflicts. The Proxmox API
+      connector lives on MR !12's branch, so this box stays unticked here
+      until both branches land.
 - [x] Asset inventory (SQLite) and reconcile against profile: unlisted devices, listed-but-silent
       systems, risky services (`discover list|diff`, and merged into `report`)
 - [x] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile

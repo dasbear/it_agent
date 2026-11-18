@@ -45,6 +45,45 @@ CREATE TABLE IF NOT EXISTS host_facts (
     ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
     hostname TEXT, os TEXT, kernel TEXT, arch TEXT, uptime_seconds INTEGER
 );
+-- UniFi collections (connectors): one row per collection, then the
+-- devices and clients it saw. insecure_tls records whether the operator
+-- opted out of TLS verification for that collection. Values are
+-- network-supplied and already sanitised by the connector.
+CREATE TABLE IF NOT EXISTS unifi_collections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
+    site TEXT NOT NULL, insecure_tls INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS unifi_devices (
+    collection_id INTEGER NOT NULL REFERENCES unifi_collections(id),
+    mac TEXT, ip TEXT, name TEXT, model TEXT, version TEXT, device_type TEXT
+);
+CREATE TABLE IF NOT EXISTS unifi_clients (
+    collection_id INTEGER NOT NULL REFERENCES unifi_collections(id),
+    mac TEXT, ip TEXT, hostname TEXT, wired INTEGER
+);
+-- Nginx Proxy Manager collections (connectors): one row per collection,
+-- then the hosts it saw. allow_http records whether the operator opted
+-- into plain HTTP for that collection.
+CREATE TABLE IF NOT EXISTS npm_collections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
+    allow_http INTEGER NOT NULL DEFAULT 0, insecure_tls INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS npm_proxy_hosts (
+    collection_id INTEGER NOT NULL REFERENCES npm_collections(id),
+    domains TEXT NOT NULL, forward_host TEXT, forward_port INTEGER,
+    enabled INTEGER, certificate_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS npm_redirection_hosts (
+    collection_id INTEGER NOT NULL REFERENCES npm_collections(id),
+    domains TEXT NOT NULL, forward_scheme TEXT, forward_domain_name TEXT,
+    preserve_path INTEGER, enabled INTEGER
+);
+CREATE TABLE IF NOT EXISTS npm_dead_hosts (
+    collection_id INTEGER NOT NULL REFERENCES npm_collections(id),
+    domains TEXT NOT NULL, enabled INTEGER
+);
 """
 
 
@@ -59,6 +98,68 @@ class HostFactsRecord:
     kernel: str | None
     arch: str | None
     uptime_seconds: int | None
+
+
+@dataclass(frozen=True)
+class UnifiCollectionRecord:
+    id: int
+    ts: str
+    target: str
+    actor: str
+    site: str
+    insecure_tls: bool
+
+
+@dataclass(frozen=True)
+class UnifiDeviceRow:
+    mac: str | None
+    ip: str | None
+    name: str | None
+    model: str | None
+    version: str | None
+    device_type: str | None
+
+
+@dataclass(frozen=True)
+class UnifiClientRow:
+    mac: str | None
+    ip: str | None
+    hostname: str | None
+    wired: bool
+
+
+@dataclass(frozen=True)
+class NpmCollectionRecord:
+    id: int
+    ts: str
+    target: str
+    actor: str
+    allow_http: bool
+    insecure_tls: bool
+
+
+@dataclass(frozen=True)
+class NpmProxyHostRow:
+    domains: tuple[str, ...]
+    forward_host: str | None
+    forward_port: int | None
+    enabled: bool
+    certificate_id: int | None
+
+
+@dataclass(frozen=True)
+class NpmRedirectionHostRow:
+    domains: tuple[str, ...]
+    forward_scheme: str | None
+    forward_domain_name: str | None
+    preserve_path: bool
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class NpmDeadHostRow:
+    domains: tuple[str, ...]
+    enabled: bool
 
 
 @dataclass(frozen=True)
@@ -241,6 +342,205 @@ class Inventory:
             arch=row["arch"],
             uptime_seconds=row["uptime_seconds"],
         )
+
+    def record_unifi_collection(
+        self,
+        *,
+        target: str,
+        actor: str,
+        site: str,
+        insecure_tls: bool,
+        devices: list[UnifiDeviceRow],
+        clients: list[UnifiClientRow],
+    ) -> int:
+        with self._db:
+            cur = self._db.execute(
+                "INSERT INTO unifi_collections (ts, target, actor, site, insecure_tls)"
+                " VALUES (?,?,?,?,?)",
+                (
+                    datetime.now(UTC).isoformat(timespec="seconds"),
+                    target,
+                    actor,
+                    site,
+                    int(insecure_tls),
+                ),
+            )
+            collection_id = int(cur.lastrowid or 0)
+            self._db.executemany(
+                "INSERT INTO unifi_devices (collection_id, mac, ip, name, model, version,"
+                " device_type) VALUES (?,?,?,?,?,?,?)",
+                [
+                    (collection_id, d.mac, d.ip, d.name, d.model, d.version, d.device_type)
+                    for d in devices
+                ],
+            )
+            self._db.executemany(
+                "INSERT INTO unifi_clients (collection_id, mac, ip, hostname, wired)"
+                " VALUES (?,?,?,?,?)",
+                [(collection_id, c.mac, c.ip, c.hostname, int(c.wired)) for c in clients],
+            )
+        return collection_id
+
+    def latest_unifi_collection(self, target: str) -> UnifiCollectionRecord | None:
+        row = self._db.execute(
+            "SELECT * FROM unifi_collections WHERE target = ? ORDER BY id DESC LIMIT 1",
+            (target,),
+        ).fetchone()
+        if row is None:
+            return None
+        return UnifiCollectionRecord(
+            id=row["id"],
+            ts=row["ts"],
+            target=row["target"],
+            actor=row["actor"],
+            site=row["site"],
+            insecure_tls=bool(row["insecure_tls"]),
+        )
+
+    def unifi_devices(self, collection_id: int) -> list[UnifiDeviceRow]:
+        rows = self._db.execute(
+            "SELECT * FROM unifi_devices WHERE collection_id = ? ORDER BY ip, mac",
+            (collection_id,),
+        ).fetchall()
+        return [
+            UnifiDeviceRow(
+                mac=r["mac"],
+                ip=r["ip"],
+                name=r["name"],
+                model=r["model"],
+                version=r["version"],
+                device_type=r["device_type"],
+            )
+            for r in rows
+        ]
+
+    def unifi_clients(self, collection_id: int) -> list[UnifiClientRow]:
+        rows = self._db.execute(
+            "SELECT * FROM unifi_clients WHERE collection_id = ? ORDER BY ip, mac",
+            (collection_id,),
+        ).fetchall()
+        return [
+            UnifiClientRow(mac=r["mac"], ip=r["ip"], hostname=r["hostname"], wired=bool(r["wired"]))
+            for r in rows
+        ]
+
+    def record_npm_collection(
+        self,
+        *,
+        target: str,
+        actor: str,
+        allow_http: bool,
+        insecure_tls: bool,
+        proxy_hosts: list[NpmProxyHostRow],
+        redirection_hosts: list[NpmRedirectionHostRow],
+        dead_hosts: list[NpmDeadHostRow],
+    ) -> int:
+        with self._db:
+            cur = self._db.execute(
+                "INSERT INTO npm_collections (ts, target, actor, allow_http, insecure_tls)"
+                " VALUES (?,?,?,?,?)",
+                (
+                    datetime.now(UTC).isoformat(timespec="seconds"),
+                    target,
+                    actor,
+                    int(allow_http),
+                    int(insecure_tls),
+                ),
+            )
+            collection_id = int(cur.lastrowid or 0)
+            self._db.executemany(
+                "INSERT INTO npm_proxy_hosts (collection_id, domains, forward_host,"
+                " forward_port, enabled, certificate_id) VALUES (?,?,?,?,?,?)",
+                [
+                    (
+                        collection_id,
+                        json.dumps(list(h.domains)),
+                        h.forward_host,
+                        h.forward_port,
+                        int(h.enabled),
+                        h.certificate_id,
+                    )
+                    for h in proxy_hosts
+                ],
+            )
+            self._db.executemany(
+                "INSERT INTO npm_redirection_hosts (collection_id, domains, forward_scheme,"
+                " forward_domain_name, preserve_path, enabled) VALUES (?,?,?,?,?,?)",
+                [
+                    (
+                        collection_id,
+                        json.dumps(list(h.domains)),
+                        h.forward_scheme,
+                        h.forward_domain_name,
+                        int(h.preserve_path),
+                        int(h.enabled),
+                    )
+                    for h in redirection_hosts
+                ],
+            )
+            self._db.executemany(
+                "INSERT INTO npm_dead_hosts (collection_id, domains, enabled) VALUES (?,?,?)",
+                [(collection_id, json.dumps(list(h.domains)), int(h.enabled)) for h in dead_hosts],
+            )
+        return collection_id
+
+    def latest_npm_collection(self, target: str) -> NpmCollectionRecord | None:
+        row = self._db.execute(
+            "SELECT * FROM npm_collections WHERE target = ? ORDER BY id DESC LIMIT 1",
+            (target,),
+        ).fetchone()
+        if row is None:
+            return None
+        return NpmCollectionRecord(
+            id=row["id"],
+            ts=row["ts"],
+            target=row["target"],
+            actor=row["actor"],
+            allow_http=bool(row["allow_http"]),
+            insecure_tls=bool(row["insecure_tls"]),
+        )
+
+    def npm_proxy_hosts(self, collection_id: int) -> list[NpmProxyHostRow]:
+        rows = self._db.execute(
+            "SELECT * FROM npm_proxy_hosts WHERE collection_id = ? ORDER BY domains",
+            (collection_id,),
+        ).fetchall()
+        return [
+            NpmProxyHostRow(
+                domains=tuple(json.loads(r["domains"])),
+                forward_host=r["forward_host"],
+                forward_port=r["forward_port"],
+                enabled=bool(r["enabled"]),
+                certificate_id=r["certificate_id"],
+            )
+            for r in rows
+        ]
+
+    def npm_redirection_hosts(self, collection_id: int) -> list[NpmRedirectionHostRow]:
+        rows = self._db.execute(
+            "SELECT * FROM npm_redirection_hosts WHERE collection_id = ? ORDER BY domains",
+            (collection_id,),
+        ).fetchall()
+        return [
+            NpmRedirectionHostRow(
+                domains=tuple(json.loads(r["domains"])),
+                forward_scheme=r["forward_scheme"],
+                forward_domain_name=r["forward_domain_name"],
+                preserve_path=bool(r["preserve_path"]),
+                enabled=bool(r["enabled"]),
+            )
+            for r in rows
+        ]
+
+    def npm_dead_hosts(self, collection_id: int) -> list[NpmDeadHostRow]:
+        rows = self._db.execute(
+            "SELECT * FROM npm_dead_hosts WHERE collection_id = ? ORDER BY domains",
+            (collection_id,),
+        ).fetchall()
+        return [
+            NpmDeadHostRow(domains=tuple(json.loads(r["domains"])), enabled=bool(r["enabled"]))
+            for r in rows
+        ]
 
     def first_seen(self, ip: str) -> str | None:
         row = self._db.execute(
