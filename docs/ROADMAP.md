@@ -31,6 +31,14 @@ Eventual customer: SMB.
       `it-agent discover sweep`; honours the profile's off-limits list and refuses if it can't
 - [ ] Connectors: SSH (Linux, read-only), Proxmox API, firewall/router API,
       reverse proxy
+      SSH is done: `it-agent discover ssh` (Tier 0, through the gate) collects
+      hostname, OS, kernel and uptime with a fixed allowlist of read-only
+      commands — no arbitrary command execution. Key auth only, the key file
+      resolved from a secrets handle (`env:` backend for the lab, see
+      docs/IDEAS.md), host keys verified strictly against known_hosts, facts
+      recorded in the inventory, disagreements with the sweep/profile
+      surfaced as conflicts. Proxmox API, firewall/router and reverse proxy
+      connectors are still to do.
 - [x] Asset inventory (SQLite) and reconcile against profile: unlisted devices, listed-but-silent
       systems, risky services (`discover list|diff`, and merged into `report`)
 - [x] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile

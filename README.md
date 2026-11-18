@@ -40,6 +40,7 @@ uv run it-agent interview            # build the network profile; q saves and qu
 uv run it-agent interview --status   # completeness, gaps, next question
 uv run it-agent report               # risks and gaps from the profile (--format json)
 uv run it-agent discover sweep 192.168.1.0/24 --reason "weekly inventory"   # needs scope.yaml
+uv run it-agent discover ssh 192.168.1.10 --user itagent --identity env:ssh-pve1 --reason "host facts"   # read-only SSH fact collection
 uv run it-agent discover diff        # what the sweep found vs what the profile says
 uv run it-agent discover drift       # what changed since the previous sweep of the same range
 ```
@@ -68,6 +69,33 @@ against false drift:
   profile records no ports — and new devices are reconcile's finding. In
   `report`, drift findings already covered by reconcile are dropped, so
   each change is reported once.
+
+## SSH connector and secrets
+
+`discover ssh` collects host facts (hostname, OS, kernel, uptime) from one
+host in scope, through the gate, Tier 0. What it can do on the host is
+fixed: an allowlist of four read-only commands (`hostname`,
+`cat /etc/os-release`, `uname -srm`, `cat /proc/uptime`), always run as
+fixed argument lists — there is no way to ask for another command.
+Facts land in the inventory (`host_facts`); a hostname that disagrees
+with the latest sweep or the profile is printed as a conflict, never
+silently overwritten.
+
+Credentials are handles, never secrets. `--identity env:ssh-pve1` tells
+the connector to read the key file's *path* from the environment
+variable `IT_AGENT_SECRET_SSH_PVE1`:
+
+```bash
+export IT_AGENT_SECRET_SSH_PVE1=~/.ssh/it-agent-pve1   # path to the key file
+```
+
+The key itself is read only by the ssh client. Handles resolve through
+a secrets-backend interface (`it_agent/secrets.py`), so Vaultwarden can
+replace env later without touching the connector. A missing or empty
+variable is an error — there is no fallback to your default keys. Host
+keys are verified against your `known_hosts` with
+`StrictHostKeyChecking=yes`: an unknown or changed key fails the
+collection. Use a dedicated, least-privilege account and key per host.
 
 ## Development
 

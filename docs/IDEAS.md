@@ -16,7 +16,15 @@
 2. **Prompt injection from the network** — tool output is data only.
 3. **Scope creep** — v1 is Linux + one firewall + lab services only.
 
+## Resolved questions
+- Where do secrets live in the lab? **Resolved 2026-11-17:** environment
+  variables, behind the secrets-backend interface in `it_agent/secrets.py`.
+  Connectors resolve a handle (`env:<name>` -> `IT_AGENT_SECRET_<NAME>`)
+  and never see a backend; Vaultwarden can replace env later by adding a
+  backend, with no connector changes. GitLab CI vars were rejected for the
+  agent itself: they only exist inside CI runs, and the agent runs on the
+  operator's hosts.
+
 ## Open questions
-- Where do secrets live in the lab (env, Vaultwarden, GitLab CI vars)?
 - Approval UX: CLI prompt, chat button, or MR-style review?
 - Should the network profile live in git so changes are reviewable as diffs?

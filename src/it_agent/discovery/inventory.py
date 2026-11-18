@@ -37,7 +37,28 @@ CREATE TABLE IF NOT EXISTS skipped (
     ip TEXT NOT NULL, reason TEXT NOT NULL,
     PRIMARY KEY (sweep_id, ip)
 );
+-- Host facts collected over SSH (connectors), appended per collection so
+-- a change of hostname/OS for an address is visible over time. Values are
+-- network-supplied and already sanitised by the connector.
+CREATE TABLE IF NOT EXISTS host_facts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
+    hostname TEXT, os TEXT, kernel TEXT, arch TEXT, uptime_seconds INTEGER
+);
 """
+
+
+@dataclass(frozen=True)
+class HostFactsRecord:
+    id: int
+    ts: str
+    target: str
+    actor: str
+    hostname: str | None
+    os: str | None
+    kernel: str | None
+    arch: str | None
+    uptime_seconds: int | None
 
 
 @dataclass(frozen=True)
@@ -156,6 +177,70 @@ class Inventory:
         ]
         out.sort(key=lambda s: tuple(int(x) for x in s.ip.split(".")))
         return out
+
+    def latest_sighting(self, ip: str) -> Sighting | None:
+        """The sighting of ``ip`` in the most recent sweep that saw it."""
+        row = self._db.execute(
+            "SELECT s.* FROM sightings s JOIN sweeps w ON w.id = s.sweep_id"
+            " WHERE s.ip = ? ORDER BY w.id DESC LIMIT 1",
+            (ip,),
+        ).fetchone()
+        if row is None:
+            return None
+        return Sighting(
+            row["ip"],
+            row["mac"],
+            row["hostname"],
+            tuple(json.loads(row["ports"])),
+            tuple(json.loads(row["via"])),
+        )
+
+    def record_host_facts(
+        self,
+        *,
+        target: str,
+        actor: str,
+        hostname: str | None,
+        os: str | None,
+        kernel: str | None,
+        arch: str | None,
+        uptime_seconds: int | None,
+    ) -> int:
+        with self._db:
+            cur = self._db.execute(
+                "INSERT INTO host_facts (ts, target, actor, hostname, os, kernel, arch,"
+                " uptime_seconds) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    datetime.now(UTC).isoformat(timespec="seconds"),
+                    target,
+                    actor,
+                    hostname,
+                    os,
+                    kernel,
+                    arch,
+                    uptime_seconds,
+                ),
+            )
+        return int(cur.lastrowid or 0)
+
+    def latest_host_facts(self, target: str) -> HostFactsRecord | None:
+        row = self._db.execute(
+            "SELECT * FROM host_facts WHERE target = ? ORDER BY id DESC LIMIT 1",
+            (target,),
+        ).fetchone()
+        if row is None:
+            return None
+        return HostFactsRecord(
+            id=row["id"],
+            ts=row["ts"],
+            target=row["target"],
+            actor=row["actor"],
+            hostname=row["hostname"],
+            os=row["os"],
+            kernel=row["kernel"],
+            arch=row["arch"],
+            uptime_seconds=row["uptime_seconds"],
+        )
 
     def first_seen(self, ip: str) -> str | None:
         row = self._db.execute(
