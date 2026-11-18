@@ -16,6 +16,7 @@ interview later only fills gaps. ``not_applicable`` closes a question for good.
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
@@ -46,6 +47,73 @@ _WINDOW_RE = re.compile(
     r"(?:\s+(?P<tz>[A-Za-z_]+(?:/[A-Za-z_+-]+)*))?$",
     re.IGNORECASE,
 )
+
+# Free-form ways of saying "there are none" to a list question. The exact set
+# in _NOT_APPLICABLE alone is not enough: an operator who answers "nothing"
+# means an empty list, and recording the word itself as a list entry once put
+# a host called "nothing" on the off-limits list and blocked every sweep.
+_NEGATIVE_EXACT = _NOT_APPLICABLE | {
+    "nothing",
+    "no",
+    "nope",
+    "nowhere",
+    "no one",
+    "no-one",
+    "nothing at all",
+    "none at all",
+    "no one at all",
+    "no hosts",
+    "no sites",
+    "no devices",
+    "no services",
+    "no contacts",
+    "no domains",
+    "no subnets",
+    "no links",
+    "no windows",
+}
+_NEGATIVE_WORDS = frozenset(
+    {"nothing", "none", "no", "nope", "nowhere", "no one", "na", "n/a", "not applicable"}
+)
+_NEGATIVE_SENTENCE_RE = re.compile(
+    r"^(?:nothing|none|no one|nowhere)\s+(?:is|are)\b", re.IGNORECASE
+)
+_NEGATIVE_EXCEPT_RES = (
+    re.compile(r"^(?:nothing|none|no one|nowhere|nope)\b[^,;]*?\bexcept\b\s*(.+)$", re.IGNORECASE),
+    re.compile(r"^(?:nothing|none|no one|nowhere|nope)\s*,\s*except\b\s*(.+)$", re.IGNORECASE),
+)
+_NEGATIVE_HEAD_COMMA_RE = re.compile(
+    r"^\s*(?:nothing|none|nope|nowhere|no one)\s*,\s*(.+)$", re.IGNORECASE
+)
+
+_HOST_LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?"
+_HOSTNAME_RE = re.compile(rf"^{_HOST_LABEL}(?:\.{_HOST_LABEL})*$")
+
+
+def _normalize_answer(text: str) -> str:
+    """Lowercased, whitespace-collapsed, trailing punctuation removed."""
+    return " ".join(text.lower().split()).strip(" .!?")
+
+
+def _negative_form(text: str) -> tuple[str, str | None] | None:
+    """Classify a whole list answer as a negative, or return None.
+
+    ("empty", None) means the operator said there are none, however they
+    phrased it. ("except", tail) means "none except <tail>": the tail still
+    has to parse as real entries before anything is recorded.
+    """
+    t = _normalize_answer(text)
+    if t in _NEGATIVE_EXACT:
+        return ("empty", None)
+    # "except" is checked before the sentence form: "nothing is off-limits
+    # except the NAS" is an exception, not an empty list.
+    for pattern in _NEGATIVE_EXCEPT_RES:
+        m = pattern.match(text.strip())
+        if m:
+            return ("except", m.group(1).strip())
+    if _NEGATIVE_SENTENCE_RE.match(t):
+        return ("empty", None)
+    return None
 
 
 class AnswerError(ValueError):
@@ -164,7 +232,7 @@ class Interview:
 
     def _target(self, q: Question, entity_id: str | None) -> tuple[Any, str]:
         """(object holding the field, attribute name)."""
-        if q.kind in (Kind.ENTITIES, Kind.WINDOWS):
+        if q.kind in (Kind.ENTITIES, Kind.TARGETS, Kind.WINDOWS):
             parent, attr = _split_field(q.field)
             obj: Any = self.profile
             for part in parent:
@@ -188,7 +256,7 @@ class Interview:
             return False  # nothing to point at yet
         obj, attr = self._target(q, entity_id)
         current = getattr(obj, attr)
-        if q.kind in (Kind.ENTITIES, Kind.WINDOWS):
+        if q.kind in (Kind.ENTITIES, Kind.TARGETS, Kind.WINDOWS):
             return not current
         if isinstance(current, Fact):
             return not current.known and current.value != NOT_APPLICABLE
@@ -217,6 +285,8 @@ class Interview:
 
         if q.kind is Kind.ENTITIES:
             return self._answer_entities(ask, text)
+        if q.kind is Kind.TARGETS:
+            return self._answer_targets(ask, text)
         if q.kind is Kind.WINDOWS:
             return self._answer_windows(ask, text)
 
@@ -318,15 +388,30 @@ class Interview:
     def _answer_entities(self, ask: Ask, text: str) -> str:
         q = ask.question
         key = _key(q, None)
-        if text.lower() in _NOT_APPLICABLE:
+        form = _negative_form(text)
+        if form is not None and form[0] == "empty":
             self.state.asked.add(key)
             return "noted: none"
+        if form is not None:  # "none except X": only the exceptions are entries
+            text = form[1] or ""
         names = [n.strip() for n in re.split(r"[,\n]", text) if n.strip()]
         if not names:
             raise AnswerError("give at least one name, or 'none'")
+        for name in names:
+            if _normalize_answer(name) in _NEGATIVE_WORDS:
+                raise AnswerError(
+                    f"{name!r} is not a name; if you mean there are none, answer 'none' on its own"
+                )
         candidate = copy.deepcopy(self.profile)
-        items = _resolve_list(candidate, q.field)
-        item_type = self._item_type(q.field)
+        added = self._append_items(candidate, q.field, names)
+        self._commit(candidate)
+        self.state.asked.add(key)
+        return "added " + ", ".join(added)
+
+    def _append_items(self, candidate: Profile, field: str, names: list[str]) -> list[str]:
+        """Append one entity per name to the collection at ``field``; returns the new ids."""
+        items = _resolve_list(candidate, field)
+        item_type = self._item_type(field)
         label_attr = next((a for a in ("name", "target") if a in item_type.model_fields), None)
         taken = {i.id for i in items}
         added: list[str] = []
@@ -343,9 +428,107 @@ class Interview:
                 setattr(item, label_attr, self._fact(name))
             items.append(item)
             added.append(sid)
+        return added
+
+    # -- target lists (off-limits and anything else discovery must resolve) ----
+
+    def _answer_targets(self, ask: Ask, text: str) -> str:
+        """Record a list of network targets, forcing each one to be resolvable.
+
+        Every entry must be an IP, a CIDR, a full hostname, or the name of a
+        host/device already in the profile — the only shapes discovery's
+        exclusions can map to addresses. Anything else is re-asked, never
+        recorded: a nonsense entry here used to sit in the profile until it
+        blocked every sweep as an unresolvable exclusion.
+        """
+        q = ask.question
+        key = _key(q, None)
+        form = _negative_form(text)
+        if form is not None and form[0] == "empty":
+            self.state.asked.add(key)
+            return "noted: none"
+        if form is not None:  # "nothing except X": X alone becomes the list
+            names = self._split_targets(form[1] or "")
+            bad = [n for n in names if self._valid_target(n) is None]
+            if not names or bad:
+                raise AnswerError(
+                    "after 'except' I need entries I can map to an address; "
+                    f"{(bad or names)[0]!r} is not one — {self._target_guidance()}"
+                )
+            return self._record_targets(ask, names)
+        head = _NEGATIVE_HEAD_COMMA_RE.match(text)
+        if head:  # "nothing, I trust the agent": commentary after a negative
+            segments = self._split_targets(head.group(1))
+            valid = [s for s in segments if self._valid_target(s) is not None]
+            if valid:
+                raise AnswerError(
+                    f"you said 'nothing' but also listed {valid[0]!r}; "
+                    "if it belongs on the list, name it without the 'nothing'"
+                )
+            self.state.asked.add(key)
+            return "noted: none"
+        names = self._split_targets(text)
+        if not names:
+            raise AnswerError(f"give at least one entry, or 'none' — {self._target_guidance()}")
+        bad = [n for n in names if self._valid_target(n) is None]
+        if bad:
+            raise AnswerError(
+                f"{bad[0]!r} cannot be mapped to an address — {self._target_guidance()}"
+            )
+        return self._record_targets(ask, names)
+
+    @staticmethod
+    def _target_guidance() -> str:
+        return (
+            "use an IP address, a CIDR (e.g. 10.0.5.0/24), a full hostname "
+            "(e.g. nas.example.com), or the name of a host or device already "
+            "in the profile"
+        )
+
+    @staticmethod
+    def _split_targets(text: str) -> list[str]:
+        parts = re.split(r"[,;\n]|\s+and\s+", text, flags=re.IGNORECASE)
+        return [p.strip() for p in parts if p.strip()]
+
+    def _record_targets(self, ask: Ask, names: list[str]) -> str:
+        q = ask.question
+        normalized = [self._valid_target(n) for n in names]
+        candidate = copy.deepcopy(self.profile)
+        added = self._append_items(candidate, q.field, [n for n in normalized if n is not None])
         self._commit(candidate)
-        self.state.asked.add(key)
+        self.state.asked.add(_key(q, None))
         return "added " + ", ".join(added)
+
+    def _known_target_ids(self) -> set[str]:
+        """Ids an off-limits name can resolve through: hosts and network devices."""
+        return {h.id for h in self.profile.systems.hosts} | {
+            d.id for d in self.profile.network.devices
+        }
+
+    def _valid_target(self, raw: str) -> str | None:
+        """The value to record for a target entry, or None if it can never resolve."""
+        t = raw.strip().rstrip(".,;!").strip()
+        if not t or any(ch.isspace() for ch in t):
+            return None
+        try:
+            return str(ipaddress.ip_address(t))
+        except ValueError:
+            pass
+        if "/" in t:
+            try:
+                return str(ipaddress.ip_network(t, strict=False))
+            except ValueError:
+                return None
+        if len(t) > 253 or not _HOSTNAME_RE.match(t):
+            return None
+        labels = t.split(".")
+        if all(label.isdigit() for label in labels):
+            return None  # a dotted quad that is not an IP is a typo, not a hostname
+        if len(labels) > 1:
+            return t  # a full hostname
+        # A bare word is only a target if it names a host/device in the profile;
+        # that id lookup is the one way discovery can ever resolve it.
+        return t if slugify(t) in self._known_target_ids() else None
 
     @staticmethod
     def _item_type(path: str) -> Any:
@@ -359,7 +542,8 @@ class Interview:
     def _answer_windows(self, ask: Ask, text: str) -> str:
         q = ask.question
         key = _key(q, None)
-        if text.lower() in _NOT_APPLICABLE:
+        form = _negative_form(text)
+        if form is not None and form[0] == "empty":
             self.state.asked.add(key)
             return "noted: no maintenance window"
         windows = []
@@ -425,7 +609,7 @@ class Interview:
             return False
         obj, attr = self._target(q, entity_id)
         current = getattr(obj, attr)
-        if q.kind in (Kind.ENTITIES, Kind.WINDOWS):
+        if q.kind in (Kind.ENTITIES, Kind.TARGETS, Kind.WINDOWS):
             return not current
         if isinstance(current, Fact):
             return not current.known and current.value != NOT_APPLICABLE

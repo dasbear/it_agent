@@ -473,7 +473,7 @@ OPS = Section(
             "ops.off_limits",
             "What must the agent never touch? (hosts, subnets or systems, comma separated)",
             "ops.off_limits",
-            Kind.ENTITIES,
+            Kind.TARGETS,
             why="Becomes a hard exclusion list, checked alongside the scope file.",
         ),
         Question(

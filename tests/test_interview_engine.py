@@ -286,7 +286,11 @@ def test_maintenance_windows_parse():
 
 
 def test_off_limits_target_is_the_name_and_reason_follows():
-    iv = make()
+    from it_agent.profile.models import Host
+
+    profile = Profile()
+    profile.systems.hosts.append(Host(id="nas"))
+    iv = make(profile)
     while (ask := iv.next()) and ask.question.id != "ops.off_limits":
         iv.answer(ask, "skip")
     iv.answer(ask, "NAS")
