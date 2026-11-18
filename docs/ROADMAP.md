@@ -27,10 +27,22 @@ Eventual customer: SMB.
 - **Done when:** a 20-minute lab interview yields a profile rated ~80% right.
 
 ## Phase 2 — Discovery, read-only (2–3 wks)
-- [ ] Network sweep within scope (ping/ARP, nmap)
+- [x] Network sweep within scope (ping, TCP connect, ARP table; stdlib only, nmap can plug in later):
+      `it-agent discover sweep`; honours the profile's off-limits list and refuses if it can't
 - [ ] Connectors: SSH (Linux, read-only), Proxmox API, firewall/router API,
       reverse proxy
-- [ ] Asset inventory; reconcile against profile; drift detection
+- [x] Asset inventory (SQLite) and reconcile against profile: unlisted devices, listed-but-silent
+      systems, risky services (`discover list|diff`, and merged into `report`)
+- [x] Drift over time: new/vanished devices between sweeps, port changes, conflicts written to the profile
+      (`discover drift [--from N --to M]`, merged into `report`). Conflicts are surfaced as
+      findings, not auto-edits: the profile file is never changed by drift.
+      False drift guarded against: ports compared only in the intersection of
+      the probed lists, skipped addresses reported as not probed, `--from/--to`
+      must cover the same range in order, MAC changes and moves detected,
+      vanished only after 2 consecutive misses (1 miss is "possibly vanished",
+      a return after a miss is "returned"), conflicts limited to what the
+      profile asserts (addresses, not ports), and report findings de-duplicated
+      against reconcile.
 - **Done when:** it finds a device/service the operator forgot about.
 
 ## Phase 3 — Monitoring and reporting (2 wks)

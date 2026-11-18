@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import date
 
@@ -55,10 +56,14 @@ def _sorted(findings: list[Finding]) -> tuple[Finding, ...]:
 
 
 def build_report(
-    profile: Profile, state: InterviewState | None = None, today: date | None = None
+    profile: Profile,
+    state: InterviewState | None = None,
+    today: date | None = None,
+    extra_risks: Sequence[Finding] = (),
 ) -> Report:
+    """``extra_risks`` carries findings from outside the profile rules, e.g. discovery."""
     today = today or date.today()
-    risks = [f for rule in RULES for f in rule(profile, today)]
+    risks = [f for rule in RULES for f in rule(profile, today)] + list(extra_risks)
 
     iv = Interview(profile, state, today=today)
     by_q: dict[str, list] = {}
