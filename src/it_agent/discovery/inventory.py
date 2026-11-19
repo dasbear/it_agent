@@ -718,6 +718,23 @@ class Inventory:
             for r in rows
         ]
 
+    def latest_npm_proxy_hosts(self) -> list[tuple[str, NpmProxyHostRow]]:
+        """Proxy hosts from the newest NPM collection for each collected target.
+
+        Returns (collection target, row) pairs: the domains in a row are
+        served by that target (the NPM host itself), which is what a caller
+        needs to reach them. Several NPM hosts can be collected over time;
+        each contributes only its latest collection, so a domain removed
+        from NPM stops appearing here.
+        """
+        rows = self._db.execute(
+            "SELECT target, MAX(id) AS cid FROM npm_collections GROUP BY target ORDER BY target"
+        ).fetchall()
+        out: list[tuple[str, NpmProxyHostRow]] = []
+        for r in rows:
+            out.extend((r["target"], h) for h in self.npm_proxy_hosts(r["cid"]))
+        return out
+
     def first_seen(self, ip: str) -> str | None:
         row = self._db.execute(
             "SELECT MIN(w.ts) AS ts FROM sightings s JOIN sweeps w ON w.id = s.sweep_id"

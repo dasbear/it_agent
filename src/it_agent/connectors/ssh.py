@@ -279,6 +279,19 @@ class SshCollector:
         self._runner = runner
         self._secrets = secrets
 
+    def resolve_identity(self, identity_ref: str) -> str:
+        """Resolve a secrets handle to the identity file path, checking it exists.
+
+        The resolved path is a secret value: it is handed to the ssh client
+        and never named in messages, output or the audit log.
+        """
+        identity_file = self._secrets.resolve(identity_ref)
+        if not Path(identity_file).is_file():
+            raise SecretError(
+                f"identity for handle {identity_ref!r} does not name an existing file"
+            )
+        return identity_file
+
     def run_allowlisted(
         self,
         name: str,
@@ -333,12 +346,7 @@ class SshCollector:
             addr = None
         if addr is not None and exclusions.covers(host):
             raise SshRefused(f"{host} is on the profile's off-limits list; not connecting")
-        identity_file = self._secrets.resolve(identity_ref)
-        if not Path(identity_file).is_file():
-            # The resolved path is a secret value: it is not named here.
-            raise SecretError(
-                f"identity for handle {identity_ref!r} does not name an existing file"
-            )
+        identity_file = self.resolve_identity(identity_ref)
 
         facts = HostFacts(target=host, user=user)
         failures: list[str] = []
