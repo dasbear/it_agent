@@ -18,6 +18,7 @@ Ground rules every check follows:
 from __future__ import annotations
 
 import ipaddress
+import re
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -29,10 +30,10 @@ from it_agent.discovery.exclusions import Exclusions
 from it_agent.discovery.inventory import Inventory
 from it_agent.monitor.config import Thresholds
 from it_agent.monitor.model import Coverage, Evaluation, Severity
-from it_agent.monitor.resolve import Resolver
+from it_agent.monitor.resolve import ResolutionError, Resolver
 from it_agent.monitor.store import MonitorStore
 from it_agent.monitor.tls import TlsError, TlsProber
-from it_agent.profile import Profile
+from it_agent.profile import UNKNOWN, Profile
 from it_agent.scope import Scope
 from it_agent.secrets import SecretError
 
@@ -351,7 +352,396 @@ def check_uptime(ctx: Context) -> CheckOutcome:
     return outcome
 
 
+# --- disk ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DfRow:
+    source: str
+    total_kb: int
+    used_kb: int
+    percent: int | None  # None when df reports '-' (it cannot judge)
+    mount: str
+
+
+def parse_df(text: str) -> list[DfRow]:
+    """Parse ``df -P -k`` output. Unparseable lines are skipped, never fatal.
+
+    POSIX mode guarantees one line per filesystem (no wrapped device
+    names); the mount point is the last field and may itself contain
+    spaces, so the split stops after five fields.
+    """
+    rows: list[DfRow] = []
+    for line in text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6 or parts[0] == "Filesystem":
+            continue
+        source, blocks, used, _avail, capacity, mount = parts
+        try:
+            total_kb, used_kb = int(blocks), int(used)
+        except ValueError:
+            continue
+        percent: int | None = None
+        if capacity.endswith("%"):
+            try:
+                percent = int(capacity[:-1])
+            except ValueError:
+                percent = None
+        rows.append(DfRow(source, total_kb, used_kb, percent, mount.strip()))
+    return rows
+
+
+def is_real_mount(row: DfRow) -> bool:
+    """The pinned pseudo-filesystem rule.
+
+    A mount is real storage iff its source is a block device (``/dev/...``)
+    or a remote share (``host:/path`` style). Everything else — tmpfs,
+    overlay, squashfs, proc, udev, fuse helpers — is pseudo and excluded.
+    Snap packages mount squashfs images from /dev/loop* under /snap, so
+    /snap mounts are excluded even though their source starts with /dev/.
+    """
+    if row.mount == "/snap" or row.mount.startswith("/snap/"):
+        return False
+    return row.source.startswith("/dev/") or ":/" in row.source
+
+
+def check_disk(ctx: Context) -> CheckOutcome:
+    outcome = CheckOutcome()
+    hosts = _ssh_hosts(ctx, "disk", outcome)
+    ssh = ctx.ssh
+    if ssh is not None:
+
+        def one(host: str) -> CheckOutcome:
+            part = CheckOutcome()
+            display = ctx.display_name(host)
+            try:
+                out = ssh.run(host, "disk")
+            except (SshError, SecretError) as e:
+                part.coverage.append(Coverage("disk", host, str(e), display))
+                return part
+            if out.returncode != 0:
+                part.coverage.append(
+                    Coverage(
+                        "disk",
+                        host,
+                        f"df failed (exit {out.returncode}); disk usage not checked",
+                        display,
+                    )
+                )
+                return part
+            rows = parse_df(out.stdout.decode("utf-8", errors="replace"))
+            if not rows:
+                part.coverage.append(
+                    Coverage("disk", host, "df returned no parseable output", display)
+                )
+                return part
+            for row in rows:
+                if not is_real_mount(row) or row.percent is None:
+                    continue
+                if row.percent >= ctx.thresholds.disk_crit_percent:
+                    severity: Severity | None = Severity.CRIT
+                elif row.percent >= ctx.thresholds.disk_warn_percent:
+                    severity = Severity.WARN
+                else:
+                    severity = None
+                part.evaluations.append(
+                    Evaluation(
+                        "disk",
+                        host,
+                        row.mount,
+                        severity,
+                        {
+                            "mount": row.mount,
+                            "source": row.source,
+                            "percent": row.percent,
+                            "used_kb": row.used_kb,
+                            "total_kb": row.total_kb,
+                        },
+                        display,
+                    )
+                )
+            return part
+
+        merged = _run_ssh_hosts(ctx, hosts, one)
+        outcome.evaluations.extend(merged.evaluations)
+        outcome.coverage.extend(merged.coverage)
+    # Proxmox storage usage is NOT checked in v1: the connector's API
+    # responses carry used/total, but the stored facts (pve_storages) do
+    # not record them, and this build does not extend the connector.
+    for target in ctx.inventory.proxmox_targets():
+        outcome.coverage.append(
+            Coverage(
+                "disk",
+                target,
+                "Proxmox storage usage is not checked: the stored Proxmox facts "
+                "do not include used/total per storage",
+                ctx.display_name(target),
+            )
+        )
+    return outcome
+
+
+# --- patches ------------------------------------------------------------------
+
+# name/suite version arch [upgradable from: old] — anything else is noise.
+_APT_LINE = re.compile(r"^(\S+)/(\S+)\s+(\S+)\s+(\S+)(?:\s+\[upgradable from: .*\])?\s*$")
+
+
+def parse_apt(text: str) -> tuple[int, int]:
+    """(total upgradable, security upgradable) from ``apt list --upgradable``.
+
+    The 'Listing...' header is skipped; lines that do not match the entry
+    shape are garbage and ignored. An entry is a security update when any
+    of its suites names a security pocket (bookworm-security,
+    jammy-security, ...).
+    """
+    total = security = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("Listing"):
+            continue
+        m = _APT_LINE.match(line)
+        if m is None:
+            continue
+        total += 1
+        if any("security" in suite for suite in m.group(2).split(",")):
+            security += 1
+    return total, security
+
+
+def check_patches(ctx: Context) -> CheckOutcome:
+    outcome = CheckOutcome()
+    hosts = _ssh_hosts(ctx, "patches", outcome)
+    ssh = ctx.ssh
+    if ssh is None:
+        return outcome
+
+    def one(host: str) -> CheckOutcome:
+        part = CheckOutcome()
+        display = ctx.display_name(host)
+        try:
+            out = ssh.run(host, "patches")
+        except (SshError, SecretError) as e:
+            part.coverage.append(Coverage("patches", host, str(e), display))
+            return part
+        if out.returncode != 0:
+            # apt missing or not a Debian-family host: unknown, not a failure.
+            part.coverage.append(
+                Coverage(
+                    "patches",
+                    host,
+                    "apt is not available on this host (not a Debian-family system?); "
+                    "patch status unknown",
+                    display,
+                )
+            )
+            return part
+        total, security = parse_apt(out.stdout.decode("utf-8", errors="replace"))
+        part.evaluations.append(
+            Evaluation(
+                "patches",
+                host,
+                "security-updates",
+                Severity.WARN if security > 0 else None,
+                {"security": security, "upgradable": total},
+                display,
+            )
+        )
+        return part
+
+    merged = _run_ssh_hosts(ctx, hosts, one)
+    outcome.evaluations.extend(merged.evaluations)
+    outcome.coverage.extend(merged.coverage)
+    return outcome
+
+
+# --- backup -------------------------------------------------------------------
+
+
+def check_backup(ctx: Context) -> CheckOutcome:
+    """v1 is expectation-only, and honest about it.
+
+    No collected data source records backup jobs or their results (the
+    Proxmox connector stores guests and storages, not backups), so there
+    is no freshness to measure and this check never fabricates one. When
+    the profile claims backups exist, the standing result is a coverage
+    gap — visible in every run and digest — not a per-host alarm.
+    """
+    outcome = CheckOutcome()
+    exists = ctx.profile.backup.exists
+    if exists.known and exists.value is True:
+        outcome.coverage.append(
+            Coverage(
+                "backup",
+                "profile",
+                "the profile says backups exist, but no collected data can verify "
+                "backup freshness yet (backup jobs are not collected in v1); "
+                "backup status is unverified",
+                "backups",
+            )
+        )
+    elif not exists.known and exists.value == UNKNOWN:
+        outcome.coverage.append(
+            Coverage(
+                "backup",
+                "profile",
+                "the profile does not say whether backups exist, so backup "
+                "freshness is not checked",
+                "backups",
+            )
+        )
+    # exists is False or NOT_APPLICABLE: nothing claimed, nothing to verify.
+    return outcome
+
+
+# --- dns ----------------------------------------------------------------------
+
+MAX_DNS_NAMES = 256
+
+
+def dns_expectations(ctx: Context) -> dict[str, set[str]]:
+    """name -> expected IPs (empty set: no expectation, observe only)."""
+    names: dict[str, set[str]] = {}
+    latest = ctx.inventory.latest()
+    if latest is not None:
+        for s in ctx.inventory.sightings(latest.id):
+            if s.hostname:
+                names.setdefault(s.hostname, set()).add(s.ip)
+    for domain in ctx.profile.network.domains:
+        if domain.name.known:
+            names.setdefault(str(domain.name.value), set())
+    for domain in ctx.inventory.latest_npm_domains():
+        names.setdefault(domain, set())
+    return names
+
+
+def check_dns(ctx: Context) -> CheckOutcome:
+    outcome = CheckOutcome()
+    if ctx.resolver is None:
+        outcome.coverage.append(Coverage("dns", "-", "no DNS resolver configured"))
+        return outcome
+    names = dns_expectations(ctx)
+    to_resolve: list[str] = []
+    for name in sorted(names):
+        expected = names[name]
+        if expected and all(not ctx.allowed(ip) for ip in expected):
+            outcome.coverage.append(
+                Coverage(
+                    "dns",
+                    name,
+                    "belongs to an off-limits or out-of-scope address; not resolved",
+                    name,
+                )
+            )
+            continue
+        to_resolve.append(name)
+    if len(to_resolve) > MAX_DNS_NAMES:
+        outcome.coverage.append(
+            Coverage(
+                "dns",
+                "-",
+                f"{len(to_resolve) - MAX_DNS_NAMES} name(s) not resolved: "
+                f"the per-run cap is {MAX_DNS_NAMES}",
+            )
+        )
+        to_resolve = to_resolve[:MAX_DNS_NAMES]
+    results = ctx.resolver.resolve_all(to_resolve)
+    for name in to_resolve:
+        expected = sorted(names[name])
+        result = results.get(name)
+        if result is None or isinstance(result, ResolutionError):
+            detail = {
+                "name": name,
+                "error": str(result) if result is not None else "no answer",
+                "expected": expected,
+            }
+            outcome.evaluations.append(
+                Evaluation("dns", name, "resolution", Severity.WARN, detail, name)
+            )
+        elif expected and not set(expected) & set(result):
+            detail = {"name": name, "resolved": list(result), "expected": expected}
+            outcome.evaluations.append(
+                Evaluation("dns", name, "resolution", Severity.WARN, detail, name)
+            )
+        else:
+            detail = {"name": name, "resolved": list(result), "expected": expected}
+            outcome.evaluations.append(Evaluation("dns", name, "resolution", None, detail, name))
+    return outcome
+
+
+# --- dhcp ---------------------------------------------------------------------
+
+
+def check_dhcp(ctx: Context) -> CheckOutcome:
+    """Inventory only: MAC conflicts between the last two sweeps, and how
+    full the latest sweep's range is. No network traffic at all."""
+    outcome = CheckOutcome()
+    sweeps = ctx.inventory.sweeps()
+    if not sweeps:
+        outcome.coverage.append(
+            Coverage("dhcp", "-", "no sweeps yet; DHCP checks need discovery data")
+        )
+        return outcome
+    latest = sweeps[-1]
+    if latest.probed > 0:
+        percent = round(100.0 * latest.up / latest.probed, 1)
+        severity = Severity.WARN if percent >= ctx.thresholds.dhcp_pool_warn_percent else None
+        outcome.evaluations.append(
+            Evaluation(
+                "dhcp",
+                latest.target,
+                "pool-usage",
+                severity,
+                {
+                    "kind": "pool-usage",
+                    "up": latest.up,
+                    "probed": latest.probed,
+                    "percent": percent,
+                },
+                latest.target,
+            )
+        )
+    if len(sweeps) < 2:
+        outcome.coverage.append(
+            Coverage(
+                "dhcp",
+                latest.target,
+                "only one sweep so far; the MAC-conflict check needs two",
+            )
+        )
+        return outcome
+    prev, current = sweeps[-2], sweeps[-1]
+    prev_map = {s.ip: s for s in ctx.inventory.sightings(prev.id)}
+    cur_map = {s.ip: s for s in ctx.inventory.sightings(current.id)}
+    for ip in sorted(set(prev_map) & set(cur_map), key=lambda x: int(ipaddress.ip_address(x))):
+        a, b = prev_map[ip], cur_map[ip]
+        if not a.mac or not b.mac:
+            continue  # cannot confirm or clear a conflict without both MACs
+        conflict = a.mac.lower() != b.mac.lower()
+        outcome.evaluations.append(
+            Evaluation(
+                "dhcp",
+                ip,
+                "mac-conflict",
+                Severity.WARN if conflict else None,
+                {
+                    "kind": "mac-conflict",
+                    "mac_a": a.mac,
+                    "mac_b": b.mac,
+                    "sweeps": [prev.id, current.id],
+                },
+                ctx.display_name(ip),
+            )
+        )
+    return outcome
+
+
 CHECK_FUNCS: dict[str, Callable[[Context], CheckOutcome]] = {
     "cert": check_cert,
+    "disk": check_disk,
+    "patches": check_patches,
+    "backup": check_backup,
+    "dns": check_dns,
+    "dhcp": check_dhcp,
     "uptime": check_uptime,
 }

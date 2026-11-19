@@ -51,7 +51,19 @@ COMMANDS: dict[str, tuple[str, ...]] = {
     "os_release": ("cat", "/etc/os-release"),
     "uname": ("uname", "-srm"),
     "uptime": ("cat", "/proc/uptime"),
+    # For the monitor's disk check: POSIX mode (one line per filesystem,
+    # no wrapping of long device names), 1K blocks.
+    "disk": ("df", "-P", "-k"),
+    # For the monitor's patches check: stdout only — apt's "not a stable
+    # CLI" warning goes to stderr and is never parsed.
+    "patches": ("apt", "list", "--upgradable"),
 }
+
+# The subset collect() runs: the host *facts*. The monitor runs "disk" and
+# "patches" itself, per check; a fact collection must not grow extra remote
+# commands (or extra failure modes, like a missing apt) just because the
+# allowlist grew.
+FACT_COMMANDS: tuple[str, ...] = ("hostname", "os_release", "uname", "uptime")
 
 _USER_OK = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _HOST_LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
@@ -359,7 +371,7 @@ class SshCollector:
                 raw = raw[:MAX_OUTPUT_BYTES]
             return raw.decode("utf-8", errors="replace")
 
-        for name in COMMANDS:
+        for name in FACT_COMMANDS:
             out = self.run_allowlisted(
                 name, host=host, user=user, port=port, identity_file=identity_file
             )

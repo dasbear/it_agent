@@ -83,10 +83,35 @@ Eventual customer: SMB.
 - **Done when:** it finds a device/service the operator forgot about.
 
 ## Phase 3 — Monitoring and reporting (2 wks)
-- [ ] Health checks: disk, cert expiry, patches, backup status, DNS/DHCP, uptime
-- [ ] Alert dedupe and plain-English explanation
-- [ ] Weekly digest
+- [x] Health checks: disk, cert expiry, patches, backup status, DNS/DHCP, uptime
+      `it-agent monitor run [--only ...] [--ssh-user ... --ssh-identity ...]`
+      (Tier 0, through the gate). Cert: TLS sightings + NPM domains, expiry
+      read via an unverified handshake, chain verification recorded. Disk and
+      patches ride the SSH allowlist (`df -P -k`, `apt list --upgradable` —
+      two new pinned entries; `discover ssh` fact collection is unchanged).
+      DNS resolves sighting/profile/NPM names against recorded expectations.
+      DHCP is inventory-only (MAC conflicts across the last two sweeps, pool
+      usage). Uptime spots reboots against the previous observation.
+      v1 limits, stated rather than hidden: Proxmox storage usage is not
+      checked (the stored facts carry no used/total), and backup status is a
+      standing coverage gap, not a measurement — no collected source records
+      backup jobs, so freshness is reported as unverifiable, never invented.
+- [x] Alert dedupe and plain-English explanation
+      Findings persist by (check, target, subject) in the inventory DB and
+      alert only on activation, escalation, resolution and reactivation;
+      severity drops update quietly. A target a run could not evaluate never
+      resolves its findings — it goes stale. Explanations are rendered from
+      structured detail at print time. Thresholds live in one place with
+      validated overrides in `monitor.yaml`. Exit code: 2 while any critical
+      finding is active.
+- [x] Weekly digest
+      `it-agent monitor digest [--days 7]`: active findings by severity,
+      the period's transitions, and the latest run's coverage, as Markdown.
+      Scheduling it (cron/systemd) is an operator step, not part of the tool.
 - **Done when:** it flags a real expiring cert or full disk before the operator.
+  The code satisfies this (checks, dedupe and digest are built and tested);
+  the live proof — flagging a real cert or disk on the lab — happens on the
+  first post-merge `monitor run` against the real inventory.
 
 ## Phase 4 — Runbooks and approved actions (3 wks)
 - [ ] Runbook format: trigger, preconditions, steps, verify, rollback
