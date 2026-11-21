@@ -1,7 +1,7 @@
 """The dad test: a full interview answered the way a non-technical SMB
 operator actually talks.
 
-The persona is Steve, who runs a print shop and has no IT staff. He answers
+The persona is Rob, who runs a car wash and has no IT staff. He answers
 in descriptions ("the Dell in the back office"), brand names, spoken numbers
 ("192 dot 168 dot 1 dot 1"), half-answers ("I think so"), and deflections
 ("ask my son"). The contract for every answer: the session never gets stuck,
@@ -69,16 +69,16 @@ class Dad:
                 continue  # re-asked; the script's next entry is the retry
 
 
-# Steve's answers, in his own words. Keys are (question id, entity id).
-STEVE = {
-    ("org.name", None): ["Steve's Print Shop"],
+# Rob's answers, in his own words. Keys are (question id, entity id).
+ROB = {
+    ("org.name", None): ["Rob's Car Wash"],
     ("org.user_count", None): ["oh about a dozen", "12"],
     ("org.sites", None): ["just the shop"],
     ("site.kind", "just-the-shop"): ["a shop"],
-    ("org.contacts", None): ["Steve, Dylan"],
-    ("contact.role", "steve"): ["I own the place"],
+    ("org.contacts", None): ["Rob, Dylan"],
+    ("contact.role", "rob"): ["I own the place"],
     ("contact.role", "dylan"): ["he's the computer guy"],
-    ("contact.on_call", "steve"): ["yeah"],
+    ("contact.on_call", "rob"): ["yeah"],
     ("contact.on_call", "dylan"): ["yes"],
     ("wan.links", None): ["Comcast"],
     ("wan.link_type", "comcast"): ["cable"],
@@ -106,10 +106,10 @@ STEVE = {
     ("host.address", "the-dell-in-the-back-office"): ["19216815", "not sure"],
     ("host.address", "the-register-computer"): ["192.168.1.20"],
     ("host.role", "the-dell-in-the-back-office"): [
-        "it runs the shop program and holds all the job files"
+        "it runs the wash program and holds all the customer files"
     ],
     ("host.role", "the-register-computer"): ["it's the till"],
-    ("host.owner", "the-dell-in-the-back-office"): ["me", "Steve"],
+    ("host.owner", "the-dell-in-the-back-office"): ["me", "Rob"],
     ("host.owner", "the-register-computer"): ["Dylan"],
     ("host.patch_cadence", "the-dell-in-the-back-office"): ["whenever it asks me to"],
     ("host.patch_cadence", "the-register-computer"): ["not sure"],
@@ -119,15 +119,15 @@ STEVE = {
     ("host.internet_exposed", "the-register-computer"): ["no"],
     ("host.managed_via", "the-dell-in-the-back-office"): ["my son logs into it"],
     ("host.managed_via", "the-register-computer"): ["not sure"],
-    ("sys.services", None): ["the print shop program, the cameras"],
-    ("service.host", "the-print-shop-program"): ["the dell", "the-dell-in-the-back-office"],
+    ("sys.services", None): ["the car wash program, the cameras"],
+    ("service.host", "the-car-wash-program"): ["the dell", "the-dell-in-the-back-office"],
     ("service.host", "the-cameras"): ["the-register-computer"],
-    ("service.criticality", "the-print-shop-program"): [
-        "if it stops we can't print anything",
+    ("service.criticality", "the-car-wash-program"): [
+        "if it stops we can't wash any cars",
         "high",
     ],
     ("service.criticality", "the-cameras"): ["low"],
-    ("service.internet_exposed", "the-print-shop-program"): ["no"],
+    ("service.internet_exposed", "the-car-wash-program"): ["no"],
     ("service.internet_exposed", "the-cameras"): ["I hope not", "no"],
     ("id.provider", None): ["the Microsoft one"],
     ("id.sso", None): ["not sure"],
@@ -139,11 +139,11 @@ STEVE = {
     ("access.reverse_proxy", None): ["what's that?"],
     ("access.tunnel", None): ["none"],
     ("email.provider", None): ["Gmail"],
-    ("net.domains", None): ["stevesprintshop.com"],
-    ("domain.registrar", "stevesprintshop-com"): ["GoDaddy I think"],
-    ("domain.dns_provider", "stevesprintshop-com"): ["no idea"],
-    ("domain.handles_email", "stevesprintshop-com"): ["yes"],
-    ("domain.mail_auth", "stevesprintshop-com"): ["not sure"],
+    ("net.domains", None): ["robscarwash.com"],
+    ("domain.registrar", "robscarwash-com"): ["GoDaddy I think"],
+    ("domain.dns_provider", "robscarwash-com"): ["no idea"],
+    ("domain.handles_email", "robscarwash-com"): ["yes"],
+    ("domain.mail_auth", "robscarwash-com"): ["not sure"],
     ("email.filtering", None): ["Gmail just does it"],
     ("email.mailboxes", None): ["6"],
     ("backup.exists", None): ["yes"],
@@ -173,7 +173,7 @@ STEVE = {
 
 def test_dad_full_interview_completes_with_a_sane_profile():
     iv = make()
-    dad = Dad(STEVE)
+    dad = Dad(ROB)
     dad.run(iv)
     assert iv.next() is None  # the session finished; it never got stuck
 
@@ -212,8 +212,8 @@ def test_dad_full_interview_completes_with_a_sane_profile():
         ("id.sso", None),
         ("access.vpn", None),
         ("access.reverse_proxy", None),
-        ("domain.dns_provider", "stevesprintshop-com"),
-        ("domain.mail_auth", "stevesprintshop-com"),
+        ("domain.dns_provider", "robscarwash-com"),
+        ("domain.mail_auth", "robscarwash-com"),
         ("backup.last_successful", None),  # "last Tuesday" is not guessed
         ("backup.last_restore_test", None),  # "never" does not fit a date field
     ]:
@@ -227,8 +227,8 @@ def test_dad_full_interview_completes_with_a_sane_profile():
         ("host.address", "the-dell-in-the-back-office"),  # "19216815"
         ("host.owner", "the-dell-in-the-back-office"),  # "me"
         ("host.backup_covered", "the-dell-in-the-back-office"),  # "I think so"
-        ("service.host", "the-print-shop-program"),  # "the dell" (see limitation)
-        ("service.criticality", "the-print-shop-program"),  # a sentence, not a level
+        ("service.host", "the-car-wash-program"),  # "the dell" (see limitation)
+        ("service.criticality", "the-car-wash-program"),  # a sentence, not a level
         ("service.internet_exposed", "the-cameras"),  # "I hope not"
         ("id.mfa", None),  # "yes, we get a text with a code"
         ("id.accounts", None),  # "about 8"
@@ -299,7 +299,7 @@ def test_not_sure_works_for_every_question_kind():
 
 def test_not_sure_works_for_reference_questions():
     iv = make()
-    iv.answer(until(iv, "org.contacts"), "Steve")
+    iv.answer(until(iv, "org.contacts"), "Rob")
     iv.answer(until(iv, "ops.escalation"), "not sure")  # REF
     assert iv.profile.ops.escalation_contact is None
     assert ("ops.escalation", None) in {(g.question.id, g.entity_id) for g in iv.gaps()}
@@ -402,7 +402,7 @@ def test_windows_in_am_pm_and_words():
 
 def test_natural_yes_and_no():
     iv = make()
-    iv.answer(until(iv, "org.contacts"), "Steve")
+    iv.answer(until(iv, "org.contacts"), "Rob")
     ask = until(iv, "contact.on_call")
     iv.answer(ask, "yeah")
     assert iv.profile.org.contacts[0].on_call.value is True
@@ -452,7 +452,7 @@ def test_session_with_a_few_real_answers_and_not_sure_for_the_rest(tmp_path):
 
     def ask_input(prompt):
         if "name of your business" in prompt:
-            return "Steve's Print Shop"
+            return "Rob's Car Wash"
         if "how many people" in prompt:
             return "12"
         if "Do you have backups" in prompt:
@@ -464,7 +464,7 @@ def test_session_with_a_few_real_answers_and_not_sure_for_the_rest(tmp_path):
         res = run_session(store, tmp_path / "interview.json", audit, "t", ask_input, lambda _: None)
     assert res.finished
     profile = store.load()
-    assert profile.org.name.value == "Steve's Print Shop"
+    assert profile.org.name.value == "Rob's Car Wash"
     assert profile.org.user_count.value == 12
     assert profile.backup.exists.value is False
     Profile.model_validate(profile.model_dump())

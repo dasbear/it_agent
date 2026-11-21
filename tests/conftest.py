@@ -358,6 +358,67 @@ class FakeResolver:
         return out
 
 
+class FakeEnrollOps:
+    """A scripted stand-in for SystemEnrollOps: no real tools, no network.
+
+    ``verify_queues`` maps a host to a list of outcomes consumed one per
+    verify call: None means success, anything else is raised. Hosts with an
+    empty or missing queue verify successfully.
+    """
+
+    def __init__(self):
+        self.generated: list[Path] = []
+        self.derived: list[Path] = []
+        self.verify_queues: dict[str, list] = {}
+        self.verify_calls: list[str] = []
+        self.scan_results: dict[str, object] = {}
+        self.stored_fps: dict[str, str | None] = {}
+        self.appended: list = []
+        self.copy_rcs: dict[str, int] = {}
+        self.copy_calls: list[str] = []
+        self.copy_error: Exception | None = None
+
+    def generate_key(self, key_path):
+        self.generated.append(key_path)
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key_path.write_text("fake private key")
+        Path(str(key_path) + ".pub").write_text("ssh-ed25519 AAAAfake rob")
+
+    def derive_public(self, key_path):
+        self.derived.append(key_path)
+        Path(str(key_path) + ".pub").write_text("ssh-ed25519 AAAAfake rob")
+
+    def verify(self, *, host, user, identity_path):
+        self.verify_calls.append(host)
+        queue = self.verify_queues.get(host)
+        if queue:
+            outcome = queue.pop(0)
+            if outcome is not None:
+                raise outcome
+
+    def scan_host_key(self, host):
+        return self.scan_results.get(host)
+
+    def stored_fingerprint(self, host):
+        return self.stored_fps.get(host)
+
+    def append_known_key(self, scanned):
+        self.appended.append(scanned)
+
+    def copy_key(self, *, host, user, public_key_path):
+        self.copy_calls.append(host)
+        if self.copy_error is not None:
+            raise self.copy_error
+        return self.copy_rcs.get(host, 0)
+
+
+def scanned_key(host, fingerprint="SHA256:fakefp"):
+    from it_agent.enroll.system import ScannedKey
+
+    line = f"{host} ssh-ed25519 AAAAfake"
+    return ScannedKey(lines=(line,), fingerprints=(fingerprint,))
+
+
 class FakeHttpRunner:
     """A scripted HTTP transport for the API connectors.
 
@@ -525,4 +586,6 @@ __all__ = [
     "FakeTlsProber",
     "FakeResolver",
     "cert_info",
+    "FakeEnrollOps",
+    "scanned_key",
 ]
