@@ -13,6 +13,13 @@ Ground rules every check follows:
   mapped to an address (the same rule the sweep lives by).
 * Output from the network is data: it is parsed defensively and anything
   unparseable degrades to coverage, not a crash.
+* Thread pools never touch sqlite-backed state. ``ctx.display_name``,
+  ``ctx.store`` and ``ctx.inventory`` are backed by sqlite connections
+  owned by the calling thread (sqlite3 objects are thread-bound and
+  raise ProgrammingError from any other thread), so anything a worker
+  needs from them is resolved on the calling thread before dispatch and
+  handed over as plain data. Workers get strings, numbers and records —
+  never the Context's state accessors.
 """
 
 from __future__ import annotations
@@ -134,21 +141,27 @@ def _ssh_hosts(ctx: Context, check: str, outcome: CheckOutcome) -> tuple[str, ..
 
 
 def _run_ssh_hosts(
-    ctx: Context, hosts: tuple[str, ...], fn: Callable[[str], CheckOutcome]
+    ctx: Context, hosts: tuple[str, ...], fn: Callable[[str, str], CheckOutcome]
 ) -> CheckOutcome:
-    """Run ``fn(host)`` over hosts in parallel, merging in host order.
+    """Run ``fn(host, display)`` over hosts in parallel, merging in host order.
 
     Per-host outcomes are merged in the (sorted) input order, not completion
     order, so a run's output is deterministic even though probing is not.
+
+    Display names are resolved here, on the calling thread, before any
+    worker starts: display_name reads the profile/inventory (sqlite,
+    thread-bound), so a worker must never call it — it receives the
+    resolved name as plain data instead.
     """
     merged = CheckOutcome()
     if not hosts:
         return merged
+    displays = {h: ctx.display_name(h) for h in hosts}
     if len(hosts) == 1:
-        parts = [fn(hosts[0])]
+        parts = [fn(hosts[0], displays[hosts[0]])]
     else:
         with ThreadPoolExecutor(max_workers=SSH_WORKERS) as pool:
-            parts = list(pool.map(fn, hosts))
+            parts = list(pool.map(lambda h: fn(h, displays[h]), hosts))
     for part in parts:
         merged.evaluations.extend(part.evaluations)
         merged.coverage.extend(part.coverage)
@@ -163,6 +176,10 @@ class CertTarget:
     connect: str  # address or name to connect to
     port: int
     server_name: str  # SNI / what the certificate is expected to be for
+    # Display name for the connect address, resolved by cert_targets on
+    # the calling thread: probes run on pool workers, and display_name
+    # reads sqlite state those workers must never touch.
+    display: str
 
     @property
     def key(self) -> tuple[str, int, str]:
@@ -185,7 +202,7 @@ def cert_targets(ctx: Context) -> list[CertTarget]:
                 continue  # off-limits or out of scope: never probed, by any check
             for port in s.ports:
                 if port in TLS_PORTS:
-                    t = CertTarget(s.ip, port, s.hostname or s.ip)
+                    t = CertTarget(s.ip, port, s.hostname or s.ip, ctx.display_name(s.ip))
                     out[t.key] = t
     for npm_target, row in ctx.inventory.latest_npm_proxy_hosts():
         if not row.enabled or not row.certificate_id:
@@ -198,7 +215,7 @@ def cert_targets(ctx: Context) -> list[CertTarget]:
             if not ctx.allowed(npm_target):
                 continue
         for domain in row.domains:
-            t = CertTarget(npm_target, 443, domain)
+            t = CertTarget(npm_target, 443, domain, ctx.display_name(npm_target))
             out[t.key] = t
     return [out[k] for k in sorted(out)]
 
@@ -225,11 +242,14 @@ def check_cert(ctx: Context) -> CheckOutcome:
     prober = ctx.tls_prober
 
     def probe(t: CertTarget) -> CheckOutcome:
+        # Worker thread: plain data only (the target's own fields, the
+        # prober, thresholds, now). No ctx.display_name / store /
+        # inventory here — they are sqlite-backed and thread-bound.
         one = CheckOutcome()
         try:
             info = prober.fetch(t.connect, t.port, t.server_name, TLS_TIMEOUT)
         except TlsError as e:
-            one.coverage.append(Coverage("cert", t.connect, str(e), ctx.display_name(t.connect)))
+            one.coverage.append(Coverage("cert", t.connect, str(e), t.display))
             return one
         days = int((info.not_after - ctx.now).total_seconds() // 86400)
         detail = {
@@ -246,7 +266,7 @@ def check_cert(ctx: Context) -> CheckOutcome:
             "expired": info.not_after <= ctx.now,
             "not_yet_valid": info.not_before > ctx.now,
         }
-        display = t.server_name if t.server_name != t.connect else ctx.display_name(t.connect)
+        display = t.server_name if t.server_name != t.connect else t.display
         one.evaluations.append(
             Evaluation(
                 check="cert",
@@ -288,9 +308,23 @@ def check_uptime(ctx: Context) -> CheckOutcome:
     if ssh is None:
         return outcome
 
-    def one(host: str) -> CheckOutcome:
+    # Previous uptimes are read here, on the calling thread: the store
+    # and the inventory are sqlite-backed and thread-bound, so the pool
+    # workers below receive the values as plain data, never the accessors.
+    previous_by_host: dict[str, int | None] = {}
+    for host in hosts:
+        previous = None
+        stored = ctx.store.latest_observation("uptime", host, "")
+        if stored is not None:
+            previous = stored.get("uptime_seconds")
+        if previous is None:
+            facts = ctx.inventory.latest_host_facts(host)
+            if facts is not None:
+                previous = facts.uptime_seconds
+        previous_by_host[host] = previous
+
+    def one(host: str, display: str) -> CheckOutcome:
         part = CheckOutcome()
-        display = ctx.display_name(host)
         try:
             out = ssh.run(host, "uptime")
         except (SshError, SecretError) as e:
@@ -302,14 +336,7 @@ def check_uptime(ctx: Context) -> CheckOutcome:
                 Coverage("uptime", host, "the uptime command failed or returned no data", display)
             )
             return part
-        previous = None
-        stored = ctx.store.latest_observation("uptime", host, "")
-        if stored is not None:
-            previous = stored.get("uptime_seconds")
-        if previous is None:
-            facts = ctx.inventory.latest_host_facts(host)
-            if facts is not None:
-                previous = facts.uptime_seconds
+        previous = previous_by_host[host]
         # The plain observation: this is the chain the next run compares
         # against, and its OK evaluation is what resolves the event findings.
         part.evaluations.append(
@@ -417,9 +444,8 @@ def check_disk(ctx: Context) -> CheckOutcome:
     ssh = ctx.ssh
     if ssh is not None:
 
-        def one(host: str) -> CheckOutcome:
+        def one(host: str, display: str) -> CheckOutcome:
             part = CheckOutcome()
-            display = ctx.display_name(host)
             try:
                 out = ssh.run(host, "disk")
             except (SshError, SecretError) as e:
@@ -578,9 +604,8 @@ def check_patches(ctx: Context) -> CheckOutcome:
     if ssh is None:
         return outcome
 
-    def one(host: str) -> CheckOutcome:
+    def one(host: str, display: str) -> CheckOutcome:
         part = CheckOutcome()
-        display = ctx.display_name(host)
         try:
             out = ssh.run(host, "patches")
         except (SshError, SecretError) as e:
