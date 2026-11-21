@@ -11,6 +11,7 @@ import pytest
 from conftest import FakeEnrollOps
 from it_agent.audit import AuditLog
 from it_agent.cli import main
+from it_agent.connectors.ssh import AuthFailed
 from it_agent.discovery import Inventory
 from it_agent.discovery.sweep import Sighting, SweepResult
 
@@ -130,6 +131,32 @@ def test_enroll_refuses_a_non_interactive_terminal(home, ops, monkeypatch, capsy
     assert ops.verify_calls == []
     actions = [(a, r) for a, r, _ in audit_entries(home)]
     assert ("ssh_enroll", "denied:non_interactive") in actions
+
+
+def test_enroll_shared_password_is_typed_once_through_the_hidden_prompt(
+    home, ops, terminal, monkeypatch, capsys
+):
+    """Both computers need a password and it's the same one: the CLI's
+    hidden-input binding is asked exactly once, both computers are fed
+    from it, and the password never reaches the terminal output."""
+    ops.verify_queues["192.168.1.11"] = [AuthFailed("no"), None]
+    ops.verify_queues["192.168.1.12"] = [AuthFailed("no"), None]
+    prompts = []
+
+    def fake_hidden_input(prompt=""):
+        prompts.append(prompt)
+        return "canary-pw"
+
+    monkeypatch.setattr("getpass.getpass", fake_hidden_input)
+    queue = script_input(monkeypatch, ["all", "rob", "yes", "no"])
+    assert main(enroll_args()) == 0
+    assert queue == []
+    assert len(prompts) == 1
+    assert ops.shared_calls == ["192.168.1.11", "192.168.1.12"]
+    assert ops.copy_calls == []
+    out = capsys.readouterr().out
+    assert "canary-pw" not in out
+    assert all(not any(b) for b in ops.shared_buffers.values())
 
 
 def test_enroll_monitor_offer_runs_the_checks_with_the_new_key(home, ops, terminal, monkeypatch):

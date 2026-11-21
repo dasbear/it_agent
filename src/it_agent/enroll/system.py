@@ -2,17 +2,25 @@
 
 Everything here is a fixed argument list handed to a system binary — never a
 shell, never operator-typed text — mirroring the SSH connector's discipline.
-Two kinds of run exist, and the difference matters:
+Three kinds of run exist, and the differences matter:
 
 * Captured runs (key generation, host-key scanning, fingerprinting) involve
   no password and no operator interaction; their output is data for the
   wizard.
-* The authorization run (``copy_key``) is the one place a password exists in
-  the whole feature, and it is never in this process: the system tool runs
-  with *inherited* stdio, so the remote computer asks the operator directly
-  and the operator types into the tool's own prompt. This module never
-  reads, captures, pipes or logs that interaction — there is no variable
-  anywhere in the enrollment code that can hold a password.
+* The per-computer authorization run (``copy_key``) keeps the password out
+  of this process entirely: the system tool runs with *inherited* stdio, so
+  the remote computer asks the operator directly and the operator types
+  into the tool's own prompt. This module never reads, captures, pipes or
+  logs that interaction.
+* The shared-password authorization run (``copy_key_with_password``) is the
+  one place a password passes through this process, under strict rules the
+  wizard chooses and this module keeps: the password arrives in a
+  ``PasswordHolder`` (a bytearray the wizard wipes when the authorization
+  phase ends); it is written to the tool's terminal exactly once, only
+  after the tool's own password prompt appears; it is never in the tool's
+  arguments or environment; and everything the tool prints is drained and
+  discarded — never stored, returned or logged — so even a tool that
+  echoes the password cannot leak it through us.
 
 Host-key bookkeeping lives here too: what is stored for a host, what the
 host presents now, and appending a newly trusted key. A stored key is only
@@ -22,10 +30,14 @@ ever appended to, never edited or removed by this code.
 from __future__ import annotations
 
 import os
+import pty
 import re
+import select
 import shutil
+import signal
 import subprocess  # noqa: S404 - fixed argument lists only, never a shell
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,12 +47,131 @@ from it_agent.secrets import default_secrets
 SCAN_TIMEOUT = 5  # seconds per host for the key scan
 RUN_TIMEOUT = 20  # subprocess cap for the captured runs
 CONNECT_TIMEOUT = 10  # seconds, handed to ssh itself
+PTY_TIMEOUT = 30.0  # seconds cap for one password-fed authorization run
+
+_PASSWORD_PROMPT = re.compile(rb"password:", re.IGNORECASE)
+_PROMPT_WINDOW = 1024  # bytes of tool output kept for prompt matching; discarded after
 
 _PUBKEY_OK = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp\d+) [A-Za-z0-9+/=]+( .*)?$")
 
 
 class EnrollSystemError(Exception):
     """A local tool failed. Messages are internal; the wizard rephrases them."""
+
+
+class PasswordHolder:
+    """The shared password, held in memory only, behind one seam.
+
+    The wizard stores the typed password here, the PTY feeder reads the
+    buffer, and the wizard wipes it when the authorization phase ends —
+    however it ends. The buffer is a bytearray precisely so it can be
+    overwritten; a plain string could not be. Nothing in this package
+    writes the buffer anywhere else: not to a file, not to a spawned
+    tool's arguments or environment, not to the audit log.
+    """
+
+    def __init__(self) -> None:
+        self.buffer = bytearray()
+
+    def store(self, text: str) -> None:
+        self.wipe()
+        self.buffer.extend(text.encode("utf-8"))
+
+    def wipe(self) -> None:
+        for i in range(len(self.buffer)):
+            self.buffer[i] = 0
+        del self.buffer[:]
+
+    def __bool__(self) -> bool:
+        return bool(self.buffer)
+
+
+@dataclass(frozen=True)
+class FedCopyResult:
+    """How one password-fed authorization run ended.
+
+    ``returncode`` is None when the run had to be stopped at the timeout.
+    ``fed`` says the password was written to the tool's terminal — it is
+    written at most once, only after the password prompt appears. There is
+    deliberately no output field: what the tool printed was discarded.
+    """
+
+    returncode: int | None
+    fed: bool
+
+
+def _run_pty(argv: list[str], password: bytearray, timeout: float = PTY_TIMEOUT) -> FedCopyResult:
+    """Run ``argv`` attached to a terminal this process controls, and feed
+    it ``password``.
+
+    The password is written (with a newline) exactly once, and only after
+    the tool's password prompt appears in its output — matching "password:"
+    in any casing covers the system tools' prompt forms. The tool is told
+    (by the caller's arguments) to ask only once, so a rejected password
+    ends the run instead of prompting again. Everything the tool prints is
+    read and thrown away on the spot. A run that never asks, or never
+    finishes, is stopped at ``timeout`` and reported with a None return
+    code rather than hanging the wizard.
+    """
+    pid, fd = pty.fork()
+    if pid == 0:  # the tool itself; its stdio is the terminal we control
+        try:
+            os.execvp(argv[0], argv)  # noqa: S606 - fixed argument list, never a shell
+        except BaseException:  # noqa: BLE001 - the child must not fall through
+            os._exit(127)
+    fed = False
+    tail = bytearray()
+    status: int | None = None
+    timed_out = False
+    deadline = time.monotonic() + timeout
+    try:
+        while status is None:
+            if time.monotonic() >= deadline:
+                timed_out = True
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                _, status = os.waitpid(pid, 0)
+                break
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:  # the tool closed the terminal: it is done
+                    _, status = os.waitpid(pid, 0)
+                    break
+                if not fed:
+                    tail += chunk
+                    if len(tail) > _PROMPT_WINDOW:
+                        del tail[: len(tail) - _PROMPT_WINDOW]
+                    if _PASSWORD_PROMPT.search(bytes(tail)):
+                        try:
+                            os.write(fd, bytes(password) + b"\n")
+                            fed = True
+                        except OSError:
+                            pass  # the tool died as it asked; the reap follows
+                        tail.clear()
+                # Whether fed or not, the chunk ends here: drained and
+                # discarded, never stored, returned or logged — so a tool
+                # that echoes the password cannot leak it through us.
+            done, st = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = st
+    except KeyboardInterrupt:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        raise
+    finally:
+        os.close(fd)
+    if timed_out or status is None:
+        return FedCopyResult(returncode=None, fed=fed)
+    return FedCopyResult(returncode=os.waitstatus_to_exitcode(status), fed=fed)
 
 
 @dataclass(frozen=True)
@@ -190,16 +321,22 @@ class SystemEnrollOps:
 
     # -- authorization -------------------------------------------------------
 
-    def copy_key(self, *, host: str, user: str, public_key_path: Path) -> int:
-        """Add the key to one host. Inherited stdio on purpose: the host asks
-        the operator for its password directly. Returns the tool's exit code.
+    def _copy_argv(
+        self, *, host: str, user: str, public_key_path: Path, single_attempt: bool
+    ) -> list[str]:
+        """The fixed argument list that adds the key to one host.
 
-        There is deliberately no stdin, capture or timeout handling here:
-        nothing about the password exchange may pass through this process.
+        ``single_attempt`` is for the password-fed run: the tool may ask
+        for the password only once, so a wrong shared password fails at
+        once instead of asking again (which the feeder would never answer,
+        and which would count against the operator's account). The
+        inherited-stdio run leaves the tool's own retries alone — there
+        the operator is sitting at the prompt and can correct a typo.
         """
         target = f"{user}@{host}"
+        once = ["-o", "NumberOfPasswordPrompts=1"] if single_attempt else []
         if shutil.which("ssh-copy-id"):
-            argv = [
+            return [
                 "ssh-copy-id",
                 "-i",
                 str(public_key_path),
@@ -207,9 +344,9 @@ class SystemEnrollOps:
                 "StrictHostKeyChecking=yes",
                 "-o",
                 f"ConnectTimeout={CONNECT_TIMEOUT}",
+                *once,
                 target,
             ]
-            return subprocess.run(argv, check=False).returncode  # noqa: S603
         if not shutil.which("ssh"):
             raise EnrollSystemError("no ssh client found on this computer")
         pub = public_key_path.read_text().strip()
@@ -224,16 +361,44 @@ class SystemEnrollOps:
             f"grep -qxF '{key_only}' ~/.ssh/authorized_keys || "
             f"echo '{key_only}' >> ~/.ssh/authorized_keys"
         )
-        argv = [
+        return [
             "ssh",
             "-o",
             "StrictHostKeyChecking=yes",
             "-o",
             f"ConnectTimeout={CONNECT_TIMEOUT}",
+            *once,
             target,
             remote,
         ]
+
+    def copy_key(self, *, host: str, user: str, public_key_path: Path) -> int:
+        """Add the key to one host. Inherited stdio on purpose: the host asks
+        the operator for its password directly. Returns the tool's exit code.
+
+        There is deliberately no stdin, capture or timeout handling here:
+        nothing about the password exchange may pass through this process.
+        """
+        argv = self._copy_argv(
+            host=host, user=user, public_key_path=public_key_path, single_attempt=False
+        )
         return subprocess.run(argv, check=False).returncode  # noqa: S603
+
+    def copy_key_with_password(
+        self, *, host: str, user: str, public_key_path: Path, password: PasswordHolder
+    ) -> FedCopyResult:
+        """Add the key to one host, feeding it the shared password.
+
+        The same fixed command as ``copy_key``, but run under a terminal
+        this process controls (see ``_run_pty``): the password leaves the
+        holder's buffer only as bytes written to that terminal, once,
+        after the tool's prompt appears. The holder is not copied, and
+        wiping it stays the wizard's job.
+        """
+        argv = self._copy_argv(
+            host=host, user=user, public_key_path=public_key_path, single_attempt=True
+        )
+        return _run_pty(argv, password.buffer)
 
     # -- verification ----------------------------------------------------------
 

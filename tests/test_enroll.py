@@ -34,12 +34,22 @@ class Rig:
     """A wizard wired to fakes, with a transcript and scripted answers."""
 
     def __init__(
-        self, tmp_path, *, ops=None, candidates=(), answers=(), scope_obj=None, exclusions=None
+        self,
+        tmp_path,
+        *,
+        ops=None,
+        candidates=(),
+        answers=(),
+        scope_obj=None,
+        exclusions=None,
+        secrets=(),
     ):
         self.home = tmp_path / "home"
         self.home.mkdir(exist_ok=True)
         self.ops = ops or FakeEnrollOps()
         self.answers = list(answers)
+        self.secrets = list(secrets)
+        self.secret_calls = 0
         self.transcript: list[str] = []
         self.audit = AuditLog(tmp_path / "audit.db")
         self.wizard = EnrollWizard(
@@ -52,6 +62,7 @@ class Rig:
             actor="cli:rob",
             reason="setting up health-check access",
             ask=self._ask,
+            get_secret=self._get_secret,
             say=self.transcript.append,
         )
 
@@ -60,6 +71,13 @@ class Rig:
         if not self.answers:
             raise EOFError
         return self.answers.pop(0)
+
+    def _get_secret(self, prompt):
+        self.transcript.append(prompt)
+        self.secret_calls += 1
+        if not self.secrets:
+            raise EOFError
+        return self.secrets.pop(0)
 
     def run(self):
         try:
@@ -406,18 +424,271 @@ def test_no_ready_computers_means_no_monitor_offer(rig):
     assert r.answers == []  # the offer question was never asked
 
 
-# --- the password cannot pass through this code -------------------------------
+# --- the shared password: typed once, memory only, wiped ----------------------
+
+CANARY = "Canary! shared pw 42"  # distinctive: greppable in every sink
 
 
-def test_no_password_machinery_anywhere_in_the_package():
+def needs_password(ops, *hosts):
+    for host in hosts:
+        ops.verify_queues[host.address] = [AuthFailed("no"), None]
+
+
+def assert_buffers_wiped(ops):
+    assert ops.shared_buffers, "the shared path really ran"
+    for buf in ops.shared_buffers.values():
+        assert not any(buf), "the password buffer was not wiped"
+
+
+def test_one_waiting_computer_never_asks_about_sharing(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL)
+    r = rig(ops=ops, candidates=[TILL, CAMERAS], answers=["all", "rob", "no"])
+    result = r.run()
+    assert result.outcomes[0].status == "added"
+    assert "same password" not in r.text
+    assert r.secret_calls == 0
+    assert ops.copy_calls == [TILL.address] and ops.shared_calls == []
+
+
+def test_shared_password_is_typed_once_and_feeds_each_computer(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "no"],
+        secrets=["one-pw-for-all"],
+    )
+    result = r.run()
+    assert [o.status for o in result.outcomes] == ["added", "added"]
+    assert r.secret_calls == 1
+    assert ops.shared_calls == [TILL.address, CAMERAS.address]
+    assert ops.copy_calls == []  # no per-computer prompts at all
+    assert "same password for all of them" in r.text
+    assert "never saved anywhere" in r.text
+    assert_buffers_wiped(ops)
+
+
+def test_shared_password_declined_keeps_per_computer_prompts(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    r = rig(ops=ops, candidates=[TILL, CAMERAS], answers=["all", "rob", "no", "no"])
+    result = r.run()
+    assert [o.status for o in result.outcomes] == ["added", "added"]
+    assert r.secret_calls == 0 and ops.shared_calls == []
+    assert ops.copy_calls == [TILL.address, CAMERAS.address]
+
+
+def test_shared_password_empty_then_good(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "no"],
+        secrets=["", "the-real-one"],
+    )
+    result = r.run()
+    assert [o.status for o in result.outcomes] == ["added", "added"]
+    assert r.secret_calls == 2
+    assert ops.shared_calls == [TILL.address, CAMERAS.address]
+    assert "That came out empty" in r.text
+
+
+def test_shared_password_empty_twice_falls_back_without_looping(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "no"],
+        secrets=["", ""],
+    )
+    result = r.run()
+    assert [o.status for o in result.outcomes] == ["added", "added"]
+    assert r.secret_calls == 2  # asked twice, never a third time
+    assert ops.shared_calls == []
+    assert ops.copy_calls == [TILL.address, CAMERAS.address]
+    assert "each computer will ask you for its password itself" in r.text
+
+
+def test_shared_rejection_offers_the_computers_own_prompt(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL)
+    ops.verify_queues[CAMERAS.address] = [AuthFailed("no"), AuthFailed("no"), None]
+    ops.shared_results[CAMERAS.address] = enroll_system.FedCopyResult(returncode=1, fed=True)
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "yes", "no"],
+        secrets=["shared-pw"],
+    )
+    result = r.run()
+    by_addr = {o.address: o.status for o in result.outcomes}
+    assert by_addr == {TILL.address: "added", CAMERAS.address: "added"}
+    assert ops.copy_calls == [CAMERAS.address]  # only the fallback used a prompt
+    assert "the password you typed wasn't accepted" in r.text
+    assert_buffers_wiped(ops)
+
+
+def test_shared_rejection_declined_own_prompt_skips_that_computer(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL)
+    ops.verify_queues[CAMERAS.address] = [AuthFailed("no"), AuthFailed("still no")]
+    ops.shared_results[CAMERAS.address] = enroll_system.FedCopyResult(returncode=1, fed=True)
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "no", "no"],
+        secrets=["shared-pw"],
+    )
+    result = r.run()
+    by_addr = {o.address: (o.status, o.reason_class) for o in result.outcomes}
+    assert by_addr[TILL.address] == ("added", "")
+    assert by_addr[CAMERAS.address] == ("skipped", "password_rejected")
+    assert ops.copy_calls == []
+    assert ("ssh_enroll.host", "skipped:password_rejected") in r.audit_results()
+    assert_buffers_wiped(ops)
+
+
+def test_shared_password_never_fed_offers_the_own_prompt(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    # CAMERAS stopped asking (the run timed out): nothing was fed.
+    ops.shared_results[CAMERAS.address] = enroll_system.FedCopyResult(returncode=None, fed=False)
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "yes", "no"],
+        secrets=["shared-pw"],
+    )
+    result = r.run()
+    by_addr = {o.address: o.status for o in result.outcomes}
+    assert by_addr == {TILL.address: "added", CAMERAS.address: "added"}
+    assert "couldn't get the password typed in" in r.text
+    assert ops.copy_calls == [CAMERAS.address]
+
+
+def test_shared_password_never_fed_and_declined_is_its_own_skip(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    ops.shared_results[CAMERAS.address] = enroll_system.FedCopyResult(returncode=1, fed=False)
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "no", "no"],
+        secrets=["shared-pw"],
+    )
+    result = r.run()
+    by_addr = {o.address: (o.status, o.reason_class) for o in result.outcomes}
+    assert by_addr[CAMERAS.address] == ("skipped", "password_not_delivered")
+    assert ("ssh_enroll.host", "skipped:password_not_delivered") in r.audit_results()
+    assert "Skipped camera recorder: I couldn't get the password typed in for it." in r.text
+
+
+def test_computer_unreachable_between_check_and_password(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL)
+    ops.verify_queues[CAMERAS.address] = [AuthFailed("no"), HostUnreachable("went off")]
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "no"],
+        secrets=["shared-pw"],
+    )
+    result = r.run()
+    by_addr = {o.address: (o.status, o.reason_class) for o in result.outcomes}
+    assert by_addr[TILL.address] == ("added", "")
+    assert by_addr[CAMERAS.address] == ("skipped", "unreachable")
+    assert_buffers_wiped(ops)
+
+
+def test_shared_password_is_fed_byte_exact(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    tricky = 'pä ss"wörd\\'  # spaces, a quote, unicode, a trailing backslash
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "no"],
+        secrets=[tricky],
+    )
+    r.run()
+    for host in (TILL.address, CAMERAS.address):
+        assert ops.shared_fed[host] == tricky.encode("utf-8")
+
+
+def test_interrupt_during_the_shared_phase_still_wipes(rig):
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    ops.shared_raises[CAMERAS.address] = KeyboardInterrupt
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes"],
+        secrets=[CANARY],
+    )
+    with pytest.raises(KeyboardInterrupt):
+        r.run()
+    assert_buffers_wiped(ops)
+
+
+def test_the_shared_password_reaches_no_sink(rig, tmp_path):
+    """The canary password flows through the holder (the fake saw its exact
+    bytes) and appears in NO sink: not the transcript, not an audit entry,
+    not the audit database's raw bytes, not any file under the agent home."""
+    ops = FakeEnrollOps()
+    needs_password(ops, TILL, CAMERAS)
+    r = rig(
+        ops=ops,
+        candidates=[TILL, CAMERAS],
+        answers=["all", "rob", "yes", "no"],
+        secrets=[CANARY],
+    )
+    r.run()
+    # proof the password really travelled the shared path (test not vacuous)
+    assert ops.shared_fed[TILL.address] == CANARY.encode()
+    assert CANARY not in r.text
+    with AuditLog(r.audit.path) as log:
+        entries = list(log.entries())
+    blob = " ".join(str(getattr(e, name, "")) for e in entries for name in vars(e)) + " ".join(
+        str(e.details) for e in entries
+    )
+    assert CANARY not in blob
+    assert CANARY.encode() not in (tmp_path / "audit.db").read_bytes()
+    for path in r.home.rglob("*"):
+        if path.is_file():
+            assert CANARY.encode() not in path.read_bytes(), path
+    assert_buffers_wiped(ops)
+
+
+# --- the password only ever travels the one seam -------------------------------
+
+
+def test_hidden_input_is_only_reachable_through_the_seam():
+    """The hidden-input call is bound in the CLI (get_secret=getpass.getpass)
+    and invoked in exactly one place — the wizard's _ask_secret. Nothing in
+    the enroll package even names it: the seam is the only way a secret can
+    be asked for, and no other seam carries one."""
     package = Path(enroll_system.__file__).parent
     for path in package.glob("*.py"):
-        source = path.read_text()
-        assert "getpass" not in source, path
-        tree = ast.parse(source)
+        assert "getpass" not in path.read_text(), path
+    wizard_source = (package / "wizard.py").read_text()
+    assert wizard_source.count("self._get_secret_fn(") == 1
+    cli_source = (package.parent / "cli.py").read_text()
+    assert "get_secret=getpass.getpass" in cli_source
+
+
+def test_no_spawned_command_gets_an_environment():
+    """A password must never ride in a spawned tool's environment, so no
+    call anywhere in the enroll package passes an env mapping."""
+    package = Path(enroll_system.__file__).parent
+    for path in package.glob("*.py"):
+        tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                assert node.func.id != "getpass", path
+            if isinstance(node, ast.Call):
+                assert "env" not in {kw.arg for kw in node.keywords}, path
 
 
 def test_copy_key_never_captures_or_pipes_stdin():
