@@ -377,6 +377,18 @@ class FakeEnrollOps:
         self.copy_rcs: dict[str, int] = {}
         self.copy_calls: list[str] = []
         self.copy_error: Exception | None = None
+        # The shared-password path. ``shared_results`` maps a host to the
+        # FedCopyResult it gets (default: exit 0, password fed);
+        # ``shared_raises`` maps a host to an exception (BaseException, so
+        # interrupts can be simulated). Every call records the holder's
+        # live buffer object — so a test can check afterwards that the
+        # wizard wiped it — and a copy of the bytes as fed, so a test can
+        # check the feeding was byte-exact.
+        self.shared_results: dict[str, object] = {}
+        self.shared_raises: dict[str, BaseException] = {}
+        self.shared_calls: list[str] = []
+        self.shared_buffers: dict[str, bytearray] = {}
+        self.shared_fed: dict[str, bytes] = {}
 
     def generate_key(self, key_path):
         self.generated.append(key_path)
@@ -410,6 +422,16 @@ class FakeEnrollOps:
         if self.copy_error is not None:
             raise self.copy_error
         return self.copy_rcs.get(host, 0)
+
+    def copy_key_with_password(self, *, host, user, public_key_path, password):
+        from it_agent.enroll.system import FedCopyResult
+
+        self.shared_calls.append(host)
+        self.shared_buffers[host] = password.buffer
+        self.shared_fed[host] = bytes(password.buffer)
+        if host in self.shared_raises:
+            raise self.shared_raises[host]
+        return self.shared_results.get(host, FedCopyResult(returncode=0, fed=True))
 
 
 def scanned_key(host, fingerprint="SHA256:fakefp"):

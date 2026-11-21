@@ -4,7 +4,13 @@ The operator answers plain questions; the wizard does every mechanic.
 See ``enroll.wizard`` for the flow and its safety rails.
 """
 
-from it_agent.enroll.system import EnrollSystemError, ScannedKey, SystemEnrollOps
+from it_agent.enroll.system import (
+    EnrollSystemError,
+    FedCopyResult,
+    PasswordHolder,
+    ScannedKey,
+    SystemEnrollOps,
+)
 from it_agent.enroll.tools import enroll_registry
 from it_agent.enroll.wizard import (
     CandidateHost,
@@ -22,7 +28,9 @@ __all__ = [
     "EnrollResult",
     "EnrollSystemError",
     "EnrollWizard",
+    "FedCopyResult",
     "HostOutcome",
+    "PasswordHolder",
     "ScannedKey",
     "SystemEnrollOps",
     "enroll_registry",

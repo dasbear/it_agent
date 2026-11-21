@@ -48,7 +48,10 @@ Deployment is held to the same standard as the interview: the person
 setting the agent up is the same non-technical operator — Rob, who runs a
 car wash — possibly working alone, with no engineer to hand steps to. The
 operator answers plain questions and does only the things only a human
-can do, like typing a password when a computer asks for it. Everything
+can do, like typing a password when a computer asks for it. When several
+computers share one password, the operator may type it once: the wizard
+keeps it only in its own memory while the setup runs, tries it once per
+computer, and wipes it when done — it is never saved anywhere. Everything
 else is the agent's job: generating keys, editing config files, setting
 permissions, remembering ID codes, scheduling. A setup step that needs a
 manual command is a defect in the wizard, not homework for the operator.

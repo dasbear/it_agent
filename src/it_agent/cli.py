@@ -859,6 +859,7 @@ def _enroll_ssh(
         audit=audit,
         actor=who,
         reason=reason,
+        get_secret=getpass.getpass,
     )
     gate = Gate(enroll_registry(wizard), scope, audit, killswitch=ks)
     res = gate.call("ssh_enroll", actor=who, target=target, reason=reason, approved_by=approved_by)
