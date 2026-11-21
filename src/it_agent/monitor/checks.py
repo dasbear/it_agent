@@ -786,6 +786,12 @@ def _backup_guest(
     outcome.evaluations.append(Evaluation("backup", target, subject, severity, detail, display))
 
 
+# The connector labels a failed archive listing with the cleaned
+# node/storage names, in the same shape the storage records carry:
+# "storage_content (pve/nas): http 500".
+_STORAGE_CONTENT_FAILURE = re.compile(r"^storage_content \(([^/()]+)/([^/()]+)\)")
+
+
 def _backup_target(ctx: Context, target: str, outcome: CheckOutcome) -> None:
     record = ctx.inventory.latest_proxmox_facts(target)
     if record is None:
@@ -806,20 +812,54 @@ def _backup_target(ctx: Context, target: str, outcome: CheckOutcome) -> None:
             )
         )
         return
-    if any(f.startswith(("storage_content", "node_storage")) for f in record.failures):
-        # Part of the archive picture is missing: the newest archive
-        # might be sitting on the storage that failed. Freshness is
-        # not evaluated rather than guessed.
-        outcome.coverage.append(
-            Coverage(
-                "backup",
-                target,
-                "the backup archive listing for this target is incomplete (part "
-                "of the collection failed); backup freshness is not evaluated",
-                display,
+    # Partition the archive-listing failures by the failed storage's
+    # status in this same collection. A failure confined to INACTIVE
+    # storages does not block the verdict: an inactive storage's
+    # archives are not restorable right now anyway, so the newest
+    # accessible backup is the honest freshness measure, and the gap
+    # is noted per storage below. A failure on an active storage, on
+    # one whose status is unknown, or a failed storage list for a node
+    # (node_storage — what storages that node has is then unknown)
+    # blocks as before: the newest archive might be sitting exactly
+    # where we could not look.
+    listing_failures = [
+        f for f in record.failures if f.startswith(("storage_content", "node_storage"))
+    ]
+    if listing_failures:
+        status_by_storage = {(s.node, s.storage): s.status for s in record.storages}
+        inactive_failed: list[str] = []
+        blocked = False
+        for failure in listing_failures:
+            m = _STORAGE_CONTENT_FAILURE.match(failure)
+            if m is None:
+                blocked = True
+                continue
+            label = f"{m.group(1)}/{m.group(2)}"
+            if status_by_storage.get((m.group(1), m.group(2))) != "inactive":
+                blocked = True
+            elif label not in inactive_failed:
+                inactive_failed.append(label)
+        if blocked:
+            outcome.coverage.append(
+                Coverage(
+                    "backup",
+                    target,
+                    "the backup archive listing for this target is incomplete (part "
+                    "of the collection failed); backup freshness is not evaluated",
+                    display,
+                )
             )
-        )
-        return
+            return
+        for label in inactive_failed:
+            outcome.coverage.append(
+                Coverage(
+                    "backup",
+                    target,
+                    f"backup archives on inactive storage {label} could not be "
+                    "listed; freshness is evaluated from the remaining storages",
+                    display,
+                )
+            )
     jobs_failed = any(f.startswith("backup_jobs") for f in record.failures)
     if jobs_failed:
         outcome.coverage.append(
@@ -915,10 +955,17 @@ def check_backup(ctx: Context) -> CheckOutcome:
     * Templates need no backups and are excluded; archives whose VMID
       belongs to no current guest are observations only.
 
-    Collections that predate backup collection, and collections whose
-    archive listing partially failed, degrade to coverage — the check
-    never guesses. With no Proxmox data at all, the original standing
-    profile gap is reported instead.
+    Partial data is partitioned by storage status: archive-listing
+    failures confined to storages the same collection recorded as
+    inactive do not block the verdict — an inactive storage's archives
+    are not restorable right now anyway, so freshness is judged from
+    the successfully listed storages and the gap is noted per storage.
+    A listing failure on an active storage, on one whose status is
+    unknown, or a failed storage list for a node (what storages it has
+    is then unknown) blocks freshness for the target: coverage, never
+    a guess. Collections that predate backup collection degrade to
+    coverage the same way. With no Proxmox data at all, the original
+    standing profile gap is reported instead.
     """
     outcome = CheckOutcome()
     targets = ctx.inventory.proxmox_targets()
