@@ -35,6 +35,7 @@ from it_agent.discovery import (
 )
 from it_agent.discovery.probe import SystemProber
 from it_agent.discovery.tools import discovery_registry
+from it_agent.enroll import CandidateHost, EnrollWizard, SystemEnrollOps, enroll_registry
 from it_agent.gate import Gate
 from it_agent.interview import Interview, InterviewState
 from it_agent.interview.session import run_session
@@ -783,6 +784,100 @@ def _report(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
     return EXIT_OK
 
 
+def _enroll_candidates(inv: Inventory, profile) -> list[CandidateHost]:
+    """Computers enrollment can offer: the latest sweep's sightings with
+    port 22 open, plus the profile's hosts. The profile's name wins for
+    display, matching the monitor's naming order."""
+    by_address: dict[str, str] = {}
+    latest = inv.latest()
+    if latest is not None:
+        for s in inv.sightings(latest.id):
+            if 22 in s.ports:
+                by_address[s.ip] = s.hostname or s.ip
+    for h in profile.systems.hosts:
+        if h.address.known:
+            by_address[str(h.address.value)] = h.id
+    return [CandidateHost(address=a, display=d) for a, d in by_address.items()]
+
+
+def _enroll_ssh(
+    args: argparse.Namespace, home: Path, scope: Scope, audit: AuditLog, ks: KillSwitch
+) -> int:
+    who = _operator()
+    reason = args.reason or "setting up health-check access"
+    if not sys.stdin.isatty():
+        # Refused before anything is touched — but still audited, like
+        # every other denial. Enrollment needs a person at the keyboard:
+        # each computer asks them for its password directly.
+        audit.append(
+            actor=who,
+            action="ssh_enroll",
+            tier=1,
+            target="enroll",
+            reason=reason,
+            result="denied:non_interactive",
+            details={"message": "enrollment needs an interactive terminal"},
+        )
+        print(
+            "This setup needs a person at the keyboard: each computer has to "
+            "ask you for its password, and that only works in a terminal "
+            "window. Run `it-agent enroll ssh` in a terminal window to use it.",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    approved_by = args.approved_by
+    if not approved_by:
+        try:
+            approved_by = input(
+                "Before we start: who is approving this setup? "
+                "Type your name — it goes in the record.\n> "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nStopped — nothing was changed.")
+            return EXIT_ERROR
+        if not approved_by:
+            print(
+                "I need a name for the record before we start. Nothing was changed.",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        profile = store.load()
+    except ProfileError as e:
+        print(f"enroll: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    with Inventory(home / "inventory.db") as inv:
+        target = _monitor_gate_target(scope, inv)
+        candidates = _enroll_candidates(inv, profile)
+    wizard = EnrollWizard(
+        home=home,
+        ops=SystemEnrollOps(Path.home() / ".ssh"),
+        scope=scope,
+        exclusions=Exclusions.from_profile(profile),
+        candidates=candidates,
+        audit=audit,
+        actor=who,
+        reason=reason,
+    )
+    gate = Gate(enroll_registry(wizard), scope, audit, killswitch=ks)
+    res = gate.call("ssh_enroll", actor=who, target=target, reason=reason, approved_by=approved_by)
+    if not res.ok:
+        print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+        return EXIT_DENIED if res.outcome == "denied" else EXIT_ERROR
+    result = res.value
+    if result.monitor_requested:
+        mon_args = argparse.Namespace(
+            only=None,
+            ssh_user=result.user,
+            ssh_identity="env:SSH_KEY",
+            reason=reason,
+            profile=args.profile,
+        )
+        return _monitor_run(mon_args, home, scope, audit, ks)
+    return EXIT_OK
+
+
 def _monitor_gate_target(scope: Scope, inv: Inventory) -> str:
     """What a monitor run is 'about' for the gate's scope check.
 
@@ -1099,6 +1194,22 @@ def build_parser() -> argparse.ArgumentParser:
     mdig.add_argument("--days", type=int, default=7, help="period to cover (default: 7)")
     mdig.add_argument("--profile", help="profile directory (default: <home>/profile)")
 
+    en = sub.add_parser(
+        "enroll", help="guided setup a non-technical operator can run, step by step"
+    )
+    esub = en.add_subparsers(dest="enroll_cmd", required=True)
+    es = esub.add_parser(
+        "ssh",
+        help="set up health-check access to your computers: the wizard makes "
+        "the key and adds it to each computer with you",
+    )
+    es.add_argument("--reason", help="why this setup is happening (goes in the record)")
+    es.add_argument(
+        "--approved-by",
+        help="name of the person approving this setup (goes in the record; asked for if not given)",
+    )
+    es.add_argument("--profile", help="profile directory (default: <home>/profile)")
+
     chk = sub.add_parser("scope", help="scope helpers")
     csub = chk.add_subparsers(dest="scope_cmd", required=True)
     cc = csub.add_parser("check", help="is a target in scope?")
@@ -1199,6 +1310,9 @@ def main(argv: list[str] | None = None) -> int:
             ok = scope.allows(args.target)
             print(f"{args.target}: {'in scope' if ok else 'OUT of scope'}")
             return EXIT_OK if ok else EXIT_DENIED
+
+        if args.cmd == "enroll":
+            return _enroll_ssh(args, home, scope, audit, ks)
 
         if args.cmd == "discover" and args.discover_cmd == "ssh":
             return _discover_ssh(args, home, scope, audit, ks)
