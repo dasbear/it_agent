@@ -169,6 +169,43 @@ def good_pve_responses():
                     "enabled": 1,
                     "avail": 500,
                     "total": 1000,
+                    "content": "iso,vztmpl,backup",
+                }
+            ]
+        ),
+        "/nodes/pve1/storage/local/status": _pve_json(
+            {"used": 400, "total": 1000, "avail": 600, "type": "dir", "active": 1}
+        ),
+        "/nodes/pve1/storage/local/content?content=backup": _pve_json(
+            [
+                {
+                    "volid": "local:backup/vzdump-qemu-100-2026_11_19-02_00_00.vma.zst",
+                    "vmid": 100,
+                    "ctime": 1795000000,
+                    "size": 2000000,
+                    "content": "backup",
+                    "format": "vma.zst",
+                },
+                {
+                    "volid": "local:backup/vzdump-lxc-101-2026_11_19-02_05_00.tar.zst",
+                    "vmid": 101,
+                    "ctime": 1795000300,
+                    "size": 500000,
+                    "content": "backup",
+                    "format": "tar.zst",
+                },
+            ]
+        ),
+        "/cluster/backup": _pve_json(
+            [
+                {
+                    "id": "backup-daily",
+                    "schedule": "daily 02:00",
+                    "storage": "local",
+                    "enabled": 1,
+                    "all": 1,
+                    "mode": "snapshot",
+                    "type": "backup",
                 }
             ]
         ),

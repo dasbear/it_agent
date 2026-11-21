@@ -80,6 +80,9 @@ def test_proxmox_collects_facts_and_records_them(home, transport, capsys):
         "/cluster/resources",
         "/nodes/pve1/status",
         "/nodes/pve1/storage",
+        "/nodes/pve1/storage/local/status",
+        "/nodes/pve1/storage/local/content?content=backup",
+        "/cluster/backup",
     }
 
 

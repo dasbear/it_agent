@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS pve_collections (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL, target TEXT NOT NULL, actor TEXT NOT NULL,
     token_id TEXT, version TEXT, tls_insecure INTEGER NOT NULL DEFAULT 0,
-    failures TEXT NOT NULL
+    failures TEXT NOT NULL,
+    backup_data INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS pve_nodes (
     collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
@@ -66,13 +67,34 @@ CREATE TABLE IF NOT EXISTS pve_nodes (
 CREATE TABLE IF NOT EXISTS pve_guests (
     collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
     node TEXT NOT NULL, vmid INTEGER NOT NULL, type TEXT NOT NULL,
-    name TEXT, status TEXT,
+    name TEXT, status TEXT, template INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (collection_id, node, vmid, type)
 );
 CREATE TABLE IF NOT EXISTS pve_storages (
     collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
     node TEXT NOT NULL, storage TEXT NOT NULL, type TEXT, status TEXT,
+    used INTEGER, total INTEGER, avail INTEGER,
     PRIMARY KEY (collection_id, node, storage)
+);
+-- Backup archives seen on storages, per collection. ctime is the
+-- archive creation time as epoch seconds, exactly as the API reports
+-- it (clock skew and all: judging it is the monitor's job, not the
+-- store's). vmid is nullable because the API does not always say
+-- which guest an archive belongs to.
+CREATE TABLE IF NOT EXISTS pve_backups (
+    collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
+    node TEXT NOT NULL, storage TEXT NOT NULL, volid TEXT NOT NULL,
+    vmid INTEGER, ctime INTEGER NOT NULL, size INTEGER,
+    PRIMARY KEY (collection_id, node, storage, volid)
+);
+-- Backup job definitions per collection: is anything even scheduled,
+-- and for which guests (all_guests, or the vmids JSON list).
+CREATE TABLE IF NOT EXISTS pve_backup_jobs (
+    collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
+    job_id TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    schedule TEXT, storage TEXT, all_guests INTEGER NOT NULL DEFAULT 0,
+    vmids TEXT NOT NULL DEFAULT '[]', mode TEXT,
+    PRIMARY KEY (collection_id, job_id)
 );
 -- UniFi collections (connectors): one row per collection, then the
 -- devices and clients it saw. insecure_tls records whether the operator
@@ -147,6 +169,7 @@ class PveGuestRecord:
     type: str
     name: str | None
     status: str | None
+    template: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +178,30 @@ class PveStorageRecord:
     storage: str
     type: str | None
     status: str | None
+    used: int | None = None  # bytes; None = usage was not recorded
+    total: int | None = None
+    avail: int | None = None
+
+
+@dataclass(frozen=True)
+class PveBackupRecord:
+    node: str
+    storage: str
+    volid: str
+    vmid: int | None
+    ctime: int  # archive creation time, epoch seconds as reported
+    size: int | None
+
+
+@dataclass(frozen=True)
+class PveBackupJobRecord:
+    job_id: str
+    enabled: bool
+    schedule: str | None
+    storage: str | None
+    all_guests: bool
+    vmids: tuple[int, ...]
+    mode: str | None
 
 
 @dataclass(frozen=True)
@@ -170,6 +217,11 @@ class PveCollectionRecord:
     nodes: tuple[PveNodeRecord, ...]
     guests: tuple[PveGuestRecord, ...]
     storages: tuple[PveStorageRecord, ...]
+    backups: tuple[PveBackupRecord, ...] = ()
+    backup_jobs: tuple[PveBackupJobRecord, ...] = ()
+    # False for collections recorded before backup collection existed:
+    # their empty backup lists mean "not looked", not "nothing there".
+    backup_data: bool = False
 
 
 @dataclass(frozen=True)
@@ -264,6 +316,27 @@ class Inventory:
         cols = {r[1] for r in self._db.execute("PRAGMA table_info(sweeps)")}
         if "backend" not in cols:
             self._db.execute("ALTER TABLE sweeps ADD COLUMN backend TEXT NOT NULL DEFAULT 'stdlib'")
+            self._db.commit()
+        # Same story for the Proxmox backup/storage-usage columns: a
+        # database written before they existed keeps every row, and the
+        # defaults say the true thing about old collections — guests
+        # were not marked as templates, storage usage was not recorded
+        # (NULL), and backup endpoints were never queried (0), so the
+        # monitor must treat those collections as "not looked", never
+        # as "looked, and there was nothing".
+        added = False
+        for table, column, ddl in (
+            ("pve_collections", "backup_data", "INTEGER NOT NULL DEFAULT 0"),
+            ("pve_guests", "template", "INTEGER NOT NULL DEFAULT 0"),
+            ("pve_storages", "used", "INTEGER"),
+            ("pve_storages", "total", "INTEGER"),
+            ("pve_storages", "avail", "INTEGER"),
+        ):
+            cols = {r[1] for r in self._db.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                added = True
+        if added:
             self._db.commit()
 
     def close(self) -> None:
@@ -439,11 +512,14 @@ class Inventory:
         nodes: tuple[PveNodeRecord, ...],
         guests: tuple[PveGuestRecord, ...],
         storages: tuple[PveStorageRecord, ...],
+        backups: tuple[PveBackupRecord, ...] = (),
+        backup_jobs: tuple[PveBackupJobRecord, ...] = (),
+        backup_data: bool = False,
     ) -> int:
         with self._db:
             cur = self._db.execute(
                 "INSERT INTO pve_collections (ts, target, actor, token_id, version,"
-                " tls_insecure, failures) VALUES (?,?,?,?,?,?,?)",
+                " tls_insecure, failures, backup_data) VALUES (?,?,?,?,?,?,?,?)",
                 (
                     datetime.now(UTC).isoformat(timespec="seconds"),
                     target,
@@ -452,6 +528,7 @@ class Inventory:
                     version,
                     1 if tls_insecure else 0,
                     json.dumps(list(failures)),
+                    1 if backup_data else 0,
                 ),
             )
             collection_id = int(cur.lastrowid or 0)
@@ -464,14 +541,53 @@ class Inventory:
                 ],
             )
             self._db.executemany(
-                "INSERT INTO pve_guests (collection_id, node, vmid, type, name, status)"
-                " VALUES (?,?,?,?,?,?)",
-                [(collection_id, g.node, g.vmid, g.type, g.name, g.status) for g in guests],
+                "INSERT INTO pve_guests (collection_id, node, vmid, type, name, status,"
+                " template) VALUES (?,?,?,?,?,?,?)",
+                [
+                    (
+                        collection_id,
+                        g.node,
+                        g.vmid,
+                        g.type,
+                        g.name,
+                        g.status,
+                        1 if g.template else 0,
+                    )
+                    for g in guests
+                ],
             )
             self._db.executemany(
-                "INSERT INTO pve_storages (collection_id, node, storage, type, status)"
-                " VALUES (?,?,?,?,?)",
-                [(collection_id, s.node, s.storage, s.type, s.status) for s in storages],
+                "INSERT INTO pve_storages (collection_id, node, storage, type, status,"
+                " used, total, avail) VALUES (?,?,?,?,?,?,?,?)",
+                [
+                    (collection_id, s.node, s.storage, s.type, s.status, s.used, s.total, s.avail)
+                    for s in storages
+                ],
+            )
+            self._db.executemany(
+                "INSERT INTO pve_backups (collection_id, node, storage, volid, vmid,"
+                " ctime, size) VALUES (?,?,?,?,?,?,?)",
+                [
+                    (collection_id, b.node, b.storage, b.volid, b.vmid, b.ctime, b.size)
+                    for b in backups
+                ],
+            )
+            self._db.executemany(
+                "INSERT INTO pve_backup_jobs (collection_id, job_id, enabled, schedule,"
+                " storage, all_guests, vmids, mode) VALUES (?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        collection_id,
+                        j.job_id,
+                        1 if j.enabled else 0,
+                        j.schedule,
+                        j.storage,
+                        1 if j.all_guests else 0,
+                        json.dumps(list(j.vmids)),
+                        j.mode,
+                    )
+                    for j in backup_jobs
+                ],
             )
         return collection_id
 
@@ -492,16 +608,42 @@ class Inventory:
             )
         )
         guests = tuple(
-            PveGuestRecord(r["node"], r["vmid"], r["type"], r["name"], r["status"])
+            PveGuestRecord(
+                r["node"], r["vmid"], r["type"], r["name"], r["status"], bool(r["template"])
+            )
             for r in self._db.execute(
                 "SELECT * FROM pve_guests WHERE collection_id = ? ORDER BY node, vmid, type",
                 (cid,),
             )
         )
         storages = tuple(
-            PveStorageRecord(r["node"], r["storage"], r["type"], r["status"])
+            PveStorageRecord(
+                r["node"], r["storage"], r["type"], r["status"], r["used"], r["total"], r["avail"]
+            )
             for r in self._db.execute(
                 "SELECT * FROM pve_storages WHERE collection_id = ? ORDER BY node, storage",
+                (cid,),
+            )
+        )
+        backups = tuple(
+            PveBackupRecord(r["node"], r["storage"], r["volid"], r["vmid"], r["ctime"], r["size"])
+            for r in self._db.execute(
+                "SELECT * FROM pve_backups WHERE collection_id = ? ORDER BY node, storage, volid",
+                (cid,),
+            )
+        )
+        backup_jobs = tuple(
+            PveBackupJobRecord(
+                r["job_id"],
+                bool(r["enabled"]),
+                r["schedule"],
+                r["storage"],
+                bool(r["all_guests"]),
+                tuple(json.loads(r["vmids"])),
+                r["mode"],
+            )
+            for r in self._db.execute(
+                "SELECT * FROM pve_backup_jobs WHERE collection_id = ? ORDER BY job_id",
                 (cid,),
             )
         )
@@ -517,7 +659,29 @@ class Inventory:
             nodes=nodes,
             guests=guests,
             storages=storages,
+            backups=backups,
+            backup_jobs=backup_jobs,
+            backup_data=bool(row["backup_data"]),
         )
+
+    def proxmox_guest_first_seen(self, target: str) -> dict[tuple[str, int, str], str]:
+        """When each guest of ``target`` first appeared in a collection.
+
+        Keyed by (node, vmid, type) like the guest rows themselves; the
+        value is the earliest collection timestamp that recorded the
+        guest. This is the inventory's only age signal for a guest, and
+        the backup check's grace window is measured from it. A guest in
+        the latest collection always has an entry (that collection is
+        itself a sighting); the map is empty when the target was never
+        collected.
+        """
+        rows = self._db.execute(
+            "SELECT g.node AS node, g.vmid AS vmid, g.type AS type, MIN(c.ts) AS ts"
+            " FROM pve_guests g JOIN pve_collections c ON c.id = g.collection_id"
+            " WHERE c.target = ? GROUP BY g.node, g.vmid, g.type",
+            (target,),
+        ).fetchall()
+        return {(r["node"], r["vmid"], r["type"]): r["ts"] for r in rows}
 
     def record_unifi_collection(
         self,

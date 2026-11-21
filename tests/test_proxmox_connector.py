@@ -108,6 +108,9 @@ def test_only_allowlisted_paths_are_requested(collector):
         "/cluster/resources",
         "/nodes/pve1/status",
         "/nodes/pve1/storage",
+        "/nodes/pve1/storage/local/status",
+        "/nodes/pve1/storage/local/content?content=backup",
+        "/cluster/backup",
     }
 
 
@@ -304,7 +307,10 @@ def test_malicious_node_names_never_reach_a_url():
     assert facts.failures.count("nodes: unusable node name in API response") == len(bad)
     for path in transport.paths():
         assert ".." not in path and " " not in path and "evil" not in path
-        assert "nöde" not in path and "?" not in path and "#" not in path
+        assert "nöde" not in path and "#" not in path
+        # The only query string a path may ever carry is the connector's
+        # one fixed content filter — fixed in code, never name-derived.
+        assert "?" not in path or path.endswith("?content=backup")
     assert "/nodes/pve1/status" in transport.paths()
 
 
