@@ -76,7 +76,14 @@ def _explain_known(check: str, detail: dict, name: str, target: str) -> str | No
             f"on {_date(detail.get('not_after'))}."
         )
     if check == "disk":
+        if detail.get("kind") == "proxmox-storage":
+            return (
+                f"Proxmox storage {detail.get('storage')} on node {detail.get('node')} "
+                f"({target}) is {detail.get('percent')}% full."
+            )
         return f"Disk {detail.get('mount')} on {name} ({target}) is {detail.get('percent')}% full."
+    if check == "backup":
+        return _explain_backup(detail, name, target)
     if check == "patches":
         return (
             f"{name} ({target}) has {detail.get('security')} security "
@@ -113,6 +120,49 @@ def _explain_known(check: str, detail: dict, name: str, target: str) -> str | No
             f"{name} ({target}) restarted recently: it has been up for "
             f"{_duration(detail.get('uptime_seconds'))}."
         )
+    return None
+
+
+def _explain_backup(detail: dict, name: str, target: str) -> str | None:
+    kind = detail.get("kind")
+    guest = detail.get("guest") or name
+    vmid = detail.get("vmid")
+    who = f"{guest} (VMID {vmid})" if vmid is not None else guest
+    if kind == "no-scheduled-jobs":
+        if detail.get("jobs_defined"):
+            return (
+                f"Every backup job on the Proxmox cluster at {target} is disabled, "
+                "so nothing is being backed up on schedule."
+            )
+        return (
+            f"No backup jobs are scheduled on the Proxmox cluster at {target}, "
+            f"but it has {detail.get('guests')} guest(s) that need backups."
+        )
+    if kind == "clock-skew":
+        skew = detail.get("clock_skew") or {}
+        return (
+            f"The only backup archives for {who} at {target} are dated in the "
+            f"future (newest {skew.get('newest_future_archive') or 'unknown'}), so "
+            "the clock that stamped them cannot be trusted and backup freshness "
+            "cannot be verified."
+        )
+    if kind == "no-backup":
+        text = f"No backup archive exists for {who} at {target}."
+        if detail.get("covered_by_job"):
+            text += " A backup job covers this guest, so a backup should exist."
+        return text
+    if kind == "freshness":
+        text = (
+            f"The last backup of {who} at {target} was on "
+            f"{_date(detail.get('last_backup'))}, {_duration(detail.get('age_seconds'))} ago."
+        )
+        skew = detail.get("clock_skew")
+        if skew:
+            text += (
+                f" {skew.get('future_archives')} archive(s) dated in the future "
+                "were ignored (clock skew)."
+            )
+        return text
     return None
 
 

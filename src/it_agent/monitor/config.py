@@ -27,6 +27,8 @@ class Thresholds:
     disk_crit_percent: int = 95
     dhcp_pool_warn_percent: int = 90  # share of a swept range seen in use
     uptime_recent_seconds: int = 600  # below this, a host counts as just-rebooted
+    backup_warn_hours: int = 48  # newest backup older than this: warn
+    backup_crit_hours: int = 96  # ...older than this: critical
 
 
 THRESHOLDS = Thresholds()
@@ -38,6 +40,8 @@ _RANGES: dict[str, tuple[int, int]] = {
     "disk_crit_percent": (1, 100),
     "dhcp_pool_warn_percent": (1, 100),
     "uptime_recent_seconds": (0, 7 * 86400),
+    "backup_warn_hours": (1, 24 * 366),
+    "backup_crit_hours": (1, 24 * 366),
 }
 
 
@@ -80,5 +84,10 @@ def load_thresholds(path: str | Path | None) -> Thresholds:
         raise MonitorConfigError(
             f"in {p}: disk_warn_percent ({merged.disk_warn_percent}) must be below "
             f"disk_crit_percent ({merged.disk_crit_percent})"
+        )
+    if merged.backup_warn_hours >= merged.backup_crit_hours:
+        raise MonitorConfigError(
+            f"in {p}: backup_warn_hours ({merged.backup_warn_hours}) must be below "
+            f"backup_crit_hours ({merged.backup_crit_hours})"
         )
     return merged

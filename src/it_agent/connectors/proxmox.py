@@ -1,17 +1,20 @@
 """Read-only Proxmox VE API connector (Tier 0).
 
 Collects an inventory picture of one Proxmox host or cluster: API
-version, nodes, VMs, LXCs and storages. Everything about the access is
+version, nodes, VMs, LXCs, storages (with per-storage usage), backup
+archives and backup job definitions. Everything about the access is
 fixed by this module, not by the caller:
 
 * Only HTTP GET, only a fixed allowlist of endpoints. Callers pick
   endpoint *names*, never paths, so there is no way to express another
-  URL — and no POST/PUT/DELETE exists in this transport at all.
-* Node names used in follow-up paths come from API responses, so they
-  are untrusted network data: a name is only turned into a path segment
-  after it matches a strict node-name pattern, and it is URL-encoded on
-  top of that. ``../``, slashes, query strings and unicode tricks have
-  nowhere to land.
+  URL — and no POST/PUT/DELETE exists in this transport at all. The one
+  query string in the whole connector (``content=backup`` on the
+  storage-content listing) is fixed in code the same way paths are.
+* Node and storage names used in follow-up paths come from API
+  responses, so they are untrusted network data: a name is only turned
+  into a path segment after it matches a strict name pattern, and it is
+  URL-encoded on top of that. ``../``, slashes, query strings and
+  unicode tricks have nowhere to land.
 * Authentication is a Proxmox API token. The token *id*
   (``user@realm!tokenname``) is not a secret and is validated as a
   plain identifier. The token *secret* comes from a secrets backend by
@@ -67,10 +70,22 @@ ENDPOINTS: dict[str, str] = {
     "cluster_resources": "/cluster/resources",
     "node_status": "/nodes/{node}/status",
     "node_storage": "/nodes/{node}/storage",
+    "storage_status": "/nodes/{node}/storage/{storage}/status",
+    "storage_content": "/nodes/{node}/storage/{storage}/content",
+    "backup_jobs": "/cluster/backup",
+}
+
+# Fixed query strings, for endpoints that need one. The query is part of
+# the endpoint definition in code — never caller-supplied — for exactly
+# the reason paths are: there must be no way to express another request.
+# The storage-content listing is always narrowed to backup archives.
+ENDPOINT_QUERIES: dict[str, str] = {
+    "storage_content": "content=backup",
 }
 
 _TOKEN_ID_OK = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+![A-Za-z0-9._-]+$")
 _NODE_OK = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?$")
+_STORAGE_OK = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?$")
 _HOST_LABEL = r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
 _HOSTNAME_OK = re.compile(rf"^{_HOST_LABEL}(?:\.{_HOST_LABEL})*$")
 _DIGITS_AND_DOTS = re.compile(r"^[0-9.]+$")
@@ -290,6 +305,17 @@ def _node_path_segment(raw: object) -> str | None:
     return urllib.parse.quote(raw, safe="")
 
 
+def _storage_path_segment(raw: object) -> str | None:
+    """A storage name from an API response, made safe for a URL path.
+
+    Same discipline as ``_node_path_segment``: storage ids are plain
+    identifiers in Proxmox, so anything else is not turned into a path.
+    """
+    if not isinstance(raw, str) or not _STORAGE_OK.fullmatch(raw):
+        return None
+    return urllib.parse.quote(raw, safe="")
+
+
 def _clean_text(raw: str, limit: int = 200) -> str:
     return _CONTROL.sub("?", raw.strip())[:limit]
 
@@ -321,6 +347,17 @@ def _as_float(value: object) -> float | None:
     return None
 
 
+def _as_flag(value: object) -> bool:
+    """A Proxmox 1/0 flag (template, enabled, all) as a bool.
+
+    Anything else — a missing key, a string, a 2 — is False: a flag the
+    API did not plainly set is a flag that is not set.
+    """
+    if isinstance(value, bool):
+        return value
+    return isinstance(value, int) and value == 1
+
+
 @dataclass(frozen=True)
 class PveNode:
     name: str
@@ -339,6 +376,7 @@ class PveGuest:
     type: str  # "qemu" or "lxc"
     name: str | None = None
     status: str | None = None
+    template: bool = False  # a template is an image, not a machine to back up
 
 
 @dataclass(frozen=True)
@@ -347,6 +385,37 @@ class PveStorage:
     storage: str
     type: str | None = None
     status: str | None = None  # "active" / "inactive" when the API says
+    # Usage in bytes, from the per-storage status endpoint. None when
+    # that endpoint failed for this storage: unknown, never guessed.
+    used: int | None = None
+    total: int | None = None
+    avail: int | None = None
+
+
+@dataclass(frozen=True)
+class PveBackup:
+    """One backup archive on one storage, from the content listing."""
+
+    node: str
+    storage: str
+    volid: str
+    vmid: int | None = None  # the API does not always attribute an archive
+    ctime: int = 0  # archive creation time, epoch seconds
+    size: int | None = None  # bytes, when the API reports it
+
+
+@dataclass(frozen=True)
+class PveBackupJob:
+    """One scheduled backup job definition (``/cluster/backup``)."""
+
+    id: str
+    enabled: bool = True  # Proxmox jobs are enabled unless they say not
+    schedule: str | None = None
+    storage: str | None = None
+    # Guest selection: either every guest, or an explicit VMID list.
+    all_guests: bool = False
+    vmids: tuple[int, ...] = ()
+    mode: str | None = None  # "snapshot" / "suspend" / "stop"
 
 
 @dataclass
@@ -358,6 +427,13 @@ class PveFacts:
     nodes: tuple[PveNode, ...] = ()
     guests: tuple[PveGuest, ...] = ()
     storages: tuple[PveStorage, ...] = ()
+    backups: tuple[PveBackup, ...] = ()
+    backup_jobs: tuple[PveBackupJob, ...] = ()
+    # True when this collection queried the backup endpoints at all.
+    # Collections recorded before backup collection existed read back
+    # False, so the monitor can tell "no backups exist" apart from
+    # "nobody looked" — the two must never be confused.
+    backup_data: bool = False
     # Allowlisted endpoints that failed, as "name: fixed reason".
     failures: tuple[str, ...] = ()
     # Endpoints whose response hit the size cap and was refused.
@@ -387,6 +463,7 @@ class PveCollector:
         ca_file: str | None,
         allow_insecure_tls: bool,
         node: str | None = None,
+        storage: str | None = None,
     ) -> PveResponse:
         """GET one allowlisted endpoint by name. There is no other way in."""
         template = ENDPOINTS.get(name)
@@ -400,7 +477,15 @@ class PveCollector:
             segment = _node_path_segment(node)
             if segment is None:
                 raise PveRefused("unusable node name; not building a path from it")
-            path = template.replace("{node}", segment)
+            path = path.replace("{node}", segment)
+        if "{storage}" in template:
+            segment = _storage_path_segment(storage)
+            if segment is None:
+                raise PveRefused("unusable storage name; not building a path from it")
+            path = path.replace("{storage}", segment)
+        query = ENDPOINT_QUERIES.get(name)
+        if query is not None:
+            path = f"{path}?{query}"
         return self._transport.get(
             path,
             host=host,
@@ -461,15 +546,24 @@ class PveCollector:
         truncated: list[str] = []
         successes = 0
 
-        def fetch(name: str, kind: type, node: str | None = None):  # noqa: ANN202
+        def fetch(  # noqa: ANN202
+            name: str,
+            kind: type,
+            node: str | None = None,
+            storage: str | None = None,
+            label: str | None = None,
+        ):
             """One endpoint's ``data``, or None with the failure recorded.
 
             Auth, TLS and redirect failures abort the whole collection:
             they are systemic and, for TLS/redirects, security-relevant.
             Everything else is a per-endpoint failure — the facts that
-            did work are kept.
+            did work are kept. ``label`` names the failure when one
+            endpoint serves many targets (per-storage reads), so the
+            operator can tell *which* storage failed.
             """
             nonlocal successes
+            shown = label or name
             try:
                 resp = self.get_allowlisted(
                     name,
@@ -480,12 +574,13 @@ class PveCollector:
                     ca_file=ca_file,
                     allow_insecure_tls=bool(allow_insecure_tls),
                     node=node,
+                    storage=storage,
                 )
             except PveTimeout:
-                failures.append(f"{name}: timed out")
+                failures.append(f"{shown}: timed out")
                 return None
             except HostUnreachable:
-                failures.append(f"{name}: unreachable")
+                failures.append(f"{shown}: unreachable")
                 return None
             if 300 <= resp.status < 400:
                 raise RedirectRefused(
@@ -498,19 +593,19 @@ class PveCollector:
                 )
             if not 200 <= resp.status < 300:
                 # The body is untrusted server text: never copied anywhere.
-                failures.append(f"{name}: http {resp.status}")
+                failures.append(f"{shown}: http {resp.status}")
                 return None
             if len(resp.body) > MAX_RESPONSE_BYTES:
-                failures.append(f"{name}: response too large")
+                failures.append(f"{shown}: response too large")
                 truncated.append(name)
                 return None
             try:
                 doc = json.loads(resp.body.decode("utf-8", errors="replace"))
             except (ValueError, RecursionError):
-                failures.append(f"{name}: response was not JSON")
+                failures.append(f"{shown}: response was not JSON")
                 return None
             if not isinstance(doc, dict) or not isinstance(doc.get("data"), kind):
-                failures.append(f"{name}: unexpected response shape")
+                failures.append(f"{shown}: unexpected response shape")
                 return None
             successes += 1
             return doc["data"]
@@ -564,11 +659,17 @@ class PveCollector:
                     type=gtype,
                     name=_clean_name(item.get("name")),
                     status=_clean_name(item.get("status")),
+                    template=_as_flag(item.get("template")),
                 )
                 guests.setdefault((guest.node, guest.vmid, guest.type), guest)
         facts.guests = tuple(sorted(guests.values(), key=lambda g: (g.node, g.vmid, g.type)))
 
-        storages: dict[tuple[str, str], PveStorage] = {}
+        # Storages are gathered as working rows first: usage and backup
+        # archives are per-storage follow-up reads, made only after the
+        # storage's name has passed the same validation a node name gets
+        # — an unusable name is recorded and the storage skipped before
+        # any path is built from it.
+        storage_rows: dict[tuple[str, str], dict] = {}
         nodes_out: list[PveNode] = []
         for row in node_rows:
             raw_name = row["raw"]
@@ -583,17 +684,34 @@ class PveCollector:
                     sname = _clean_name(item.get("storage"))
                     if sname is None:
                         continue
+                    if _storage_path_segment(item.get("storage")) is None:
+                        failures.append("node_storage: unusable storage name in API response")
+                        continue
                     active = item.get("active")
                     status = None
                     if isinstance(active, int) and not isinstance(active, bool):
                         status = "active" if active == 1 else "inactive"
-                    storage = PveStorage(
-                        node=row["name"],
-                        storage=sname,
-                        type=_clean_name(item.get("type")),
-                        status=status,
+                    content = item.get("content")
+                    content_types = (
+                        {c.strip() for c in content.split(",") if c.strip()}
+                        if isinstance(content, str)
+                        else set()
                     )
-                    storages.setdefault((storage.node, storage.storage), storage)
+                    storage_rows.setdefault(
+                        (row["name"], sname),
+                        {
+                            "node": row["name"],
+                            "raw_node": raw_name,
+                            "storage": sname,
+                            "raw_storage": item.get("storage"),
+                            "type": _clean_name(item.get("type")),
+                            "status": status,
+                            "content_types": content_types,
+                            "used": None,
+                            "total": None,
+                            "avail": None,
+                        },
+                    )
             nodes_out.append(
                 PveNode(
                     name=row["name"],
@@ -605,8 +723,100 @@ class PveCollector:
                     uptime=row["uptime"],
                 )
             )
+
+        backups: dict[tuple[str, str, str], PveBackup] = {}
+        for srow in storage_rows.values():
+            label = f"{srow['node']}/{srow['storage']}"
+            status_data = fetch(
+                "storage_status",
+                dict,
+                node=srow["raw_node"],
+                storage=srow["raw_storage"],
+                label=f"storage_status ({label})",
+            )
+            if isinstance(status_data, dict):
+                srow["used"] = _as_int(status_data.get("used"))
+                srow["total"] = _as_int(status_data.get("total"))
+                srow["avail"] = _as_int(status_data.get("avail"))
+            # A storage that declares its content types and does not
+            # list backups cannot hold any: skip the call entirely.
+            # When the types are unknown, ask — a clean API error is a
+            # recorded per-endpoint failure, never a failed collection.
+            if srow["content_types"] and "backup" not in srow["content_types"]:
+                continue
+            content_data = fetch(
+                "storage_content",
+                list,
+                node=srow["raw_node"],
+                storage=srow["raw_storage"],
+                label=f"storage_content ({label})",
+            )
+            if isinstance(content_data, list):
+                for item in content_data:
+                    if not isinstance(item, dict):
+                        continue
+                    volid = _clean_name(item.get("volid"))
+                    ctime = _as_int(item.get("ctime"))
+                    if volid is None or ctime is None:
+                        continue  # an archive with no id or no date is unusable
+                    backup = PveBackup(
+                        node=srow["node"],
+                        storage=srow["storage"],
+                        volid=volid,
+                        vmid=_as_int(item.get("vmid")),
+                        ctime=ctime,
+                        size=_as_int(item.get("size")),
+                    )
+                    backups.setdefault((backup.node, backup.storage, backup.volid), backup)
+
+        jobs: dict[str, PveBackupJob] = {}
+        jobs_data = fetch("backup_jobs", list)
+        if isinstance(jobs_data, list):
+            for item in jobs_data:
+                if not isinstance(item, dict):
+                    continue
+                job_id = _clean_name(item.get("id"))
+                if job_id is None:
+                    continue
+                vmids: list[int] = []
+                raw_vmids = item.get("vmid")
+                if isinstance(raw_vmids, str):
+                    candidates: list[object] = list(raw_vmids.split(","))
+                elif raw_vmids is None:
+                    candidates = []
+                else:
+                    candidates = [raw_vmids]
+                for cand in candidates:
+                    v = _as_int(cand)
+                    if v is not None:
+                        vmids.append(v)
+                job = PveBackupJob(
+                    id=job_id,
+                    enabled=_as_flag(item["enabled"]) if "enabled" in item else True,
+                    schedule=_clean_name(item.get("schedule")),
+                    storage=_clean_name(item.get("storage")),
+                    all_guests=_as_flag(item.get("all")),
+                    vmids=tuple(sorted(set(vmids))),
+                    mode=_clean_name(item.get("mode")),
+                )
+                jobs.setdefault(job.id, job)
+
         facts.nodes = tuple(sorted(nodes_out, key=lambda n: n.name))
-        facts.storages = tuple(sorted(storages.values(), key=lambda s: (s.node, s.storage)))
+        facts.storages = tuple(
+            PveStorage(
+                node=r["node"],
+                storage=r["storage"],
+                type=r["type"],
+                status=r["status"],
+                used=r["used"],
+                total=r["total"],
+                avail=r["avail"],
+            )
+            for r in sorted(storage_rows.values(), key=lambda r: (r["node"], r["storage"]))
+        )
+        facts.backups = tuple(sorted(backups.values(), key=lambda b: (b.node, b.storage, b.volid)))
+        facts.backup_jobs = tuple(sorted(jobs.values(), key=lambda j: j.id))
+        facts.backup_data = True
         facts.failures = tuple(failures)
         facts.truncated = tuple(truncated)
         if successes == 0:

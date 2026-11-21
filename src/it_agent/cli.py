@@ -324,6 +324,7 @@ def _discover_proxmox(
                             "type": g.type,
                             "name": g.name,
                             "status": g.status,
+                            "template": g.template,
                         }
                         for g in facts.guests
                     ],
@@ -333,9 +334,36 @@ def _discover_proxmox(
                             "storage": s.storage,
                             "type": s.type,
                             "status": s.status,
+                            "used": s.used,
+                            "total": s.total,
+                            "avail": s.avail,
                         }
                         for s in facts.storages
                     ],
+                    "backups": [
+                        {
+                            "node": b.node,
+                            "storage": b.storage,
+                            "volid": b.volid,
+                            "vmid": b.vmid,
+                            "ctime": b.ctime,
+                            "size": b.size,
+                        }
+                        for b in facts.backups
+                    ],
+                    "backup_jobs": [
+                        {
+                            "id": j.id,
+                            "enabled": j.enabled,
+                            "schedule": j.schedule,
+                            "storage": j.storage,
+                            "all_guests": j.all_guests,
+                            "vmids": list(j.vmids),
+                            "mode": j.mode,
+                        }
+                        for j in facts.backup_jobs
+                    ],
+                    "backup_data": facts.backup_data,
                     "failures": list(facts.failures),
                     "truncated": list(facts.truncated),
                     "conflicts": list(facts.conflicts),
@@ -352,7 +380,8 @@ def _discover_proxmox(
     print(
         f"proxmox {facts.target}: version {clean(facts.version or '-')}, "
         f"{len(facts.nodes)} node(s), {len(facts.guests)} guest(s), "
-        f"{len(facts.storages)} storage(s)"
+        f"{len(facts.storages)} storage(s), "
+        f"{len(facts.backups)} backup archive(s), {len(facts.backup_jobs)} backup job(s)"
     )
     for n in facts.nodes:
         print(f"node {clean(n.name)}  status {clean(n.status or '-')}")

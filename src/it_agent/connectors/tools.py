@@ -20,6 +20,8 @@ from it_agent.discovery.inventory import (
     NpmDeadHostRow,
     NpmProxyHostRow,
     NpmRedirectionHostRow,
+    PveBackupJobRecord,
+    PveBackupRecord,
     PveGuestRecord,
     PveNodeRecord,
     PveStorageRecord,
@@ -97,8 +99,9 @@ def connector_registry(
         @reg.register(
             "proxmox_collect",
             Tier.OBSERVE,
-            "Read-only Proxmox VE API collection: version, nodes, VMs, LXCs and "
-            "storages via a fixed GET allowlist. API token by secrets handle only.",
+            "Read-only Proxmox VE API collection: version, nodes, VMs, LXCs, "
+            "storages (with usage), backup archives and backup jobs via a "
+            "fixed GET allowlist. API token by secrets handle only.",
         )
         def proxmox_collect(
             target: str,
@@ -138,11 +141,24 @@ def connector_registry(
                     for n in facts.nodes
                 ),
                 guests=tuple(
-                    PveGuestRecord(g.node, g.vmid, g.type, g.name, g.status) for g in facts.guests
+                    PveGuestRecord(g.node, g.vmid, g.type, g.name, g.status, g.template)
+                    for g in facts.guests
                 ),
                 storages=tuple(
-                    PveStorageRecord(s.node, s.storage, s.type, s.status) for s in facts.storages
+                    PveStorageRecord(s.node, s.storage, s.type, s.status, s.used, s.total, s.avail)
+                    for s in facts.storages
                 ),
+                backups=tuple(
+                    PveBackupRecord(b.node, b.storage, b.volid, b.vmid, b.ctime, b.size)
+                    for b in facts.backups
+                ),
+                backup_jobs=tuple(
+                    PveBackupJobRecord(
+                        j.id, j.enabled, j.schedule, j.storage, j.all_guests, j.vmids, j.mode
+                    )
+                    for j in facts.backup_jobs
+                ),
+                backup_data=facts.backup_data,
             )
             return facts
 
