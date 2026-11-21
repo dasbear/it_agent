@@ -42,6 +42,17 @@ question:
   re-ask that says what to type instead, or recorded as a gap. It is never
   recorded verbatim into a field that machinery later has to resolve.
 
+### Deployment is for the same person
+
+Deployment is held to the same standard as the interview: the person
+setting the agent up is the same non-technical operator — Rob, who runs a
+car wash — possibly working alone, with no engineer to hand steps to. The
+operator answers plain questions and does only the things only a human
+can do, like typing a password when a computer asks for it. Everything
+else is the agent's job: generating keys, editing config files, setting
+permissions, remembering ID codes, scheduling. A setup step that needs a
+manual command is a defect in the wizard, not homework for the operator.
+
 ## Trust model (core requirement)
 
 | Tier | Name | Behaviour |

@@ -135,6 +135,18 @@ Eventual customer: SMB.
 Run the agent on the lab for two weeks against the PRD success criteria
 before starting any SMB work.
 
+## Deployment
+The setup wizard: guided flows that take the same non-technical operator
+from a fresh install to a working agent (PRD, "Deployment is for the same
+person").
+- [x] `enroll ssh` — guided SSH key enrollment: key generation, secrets
+  wiring, host-key trust, per-host authorization, verification
+- [ ] Guided install (no terminal steps for the operator)
+- [ ] Scope creation in plain language
+- [ ] Credential walkthroughs (Proxmox token)
+- [ ] Digest scheduling
+**Done when:** a non-technical operator can complete setup unaided.
+
 ## SMB phase (after lab gate)
 - Windows/AD/Entra/Google Workspace connectors
 - Onboarding/offboarding checklists across identity, email, devices
