@@ -15,6 +15,7 @@ import json
 import os
 import sqlite3
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from it_agent.audit import AuditLog
@@ -38,6 +39,12 @@ from it_agent.gate import Gate
 from it_agent.interview import Interview, InterviewState
 from it_agent.interview.session import run_session
 from it_agent.killswitch import KillSwitch
+from it_agent.monitor import MonitorConfigError, MonitorEngine, MonitorStore, load_thresholds
+from it_agent.monitor.checks import CHECKS as MONITOR_CHECKS
+from it_agent.monitor.render import render_digest, render_findings, render_run
+from it_agent.monitor.resolve import SystemResolver
+from it_agent.monitor.tls import SystemTlsProber
+from it_agent.monitor.tools import monitor_registry
 from it_agent.profile import ProfileError, ProfileStore
 from it_agent.report import build_report, render_json, render_text
 from it_agent.report.render import clean
@@ -747,6 +754,127 @@ def _report(args: argparse.Namespace, home: Path, audit: AuditLog) -> int:
     return EXIT_OK
 
 
+def _monitor_gate_target(scope: Scope, inv: Inventory) -> str:
+    """What a monitor run is 'about' for the gate's scope check.
+
+    The network discovery most recently swept; failing that, the first
+    network (or host) the scope authorises. An empty scope yields a target
+    the gate will deny, which is the correct answer.
+    """
+    latest = inv.latest()
+    if latest is not None:
+        return latest.target
+    if scope.networks:
+        return str(scope.networks[0])
+    if scope.hosts:
+        return sorted(scope.hosts)[0]
+    return "monitor"
+
+
+def _monitor_run(
+    args: argparse.Namespace, home: Path, scope: Scope, audit: AuditLog, ks: KillSwitch
+) -> int:
+    who = _operator()
+    try:
+        thresholds = load_thresholds(home / "monitor.yaml")
+    except MonitorConfigError as e:
+        print(f"monitor: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.only:
+        checks = tuple(c.strip() for c in args.only.split(",") if c.strip())
+        unknown = [c for c in checks if c not in MONITOR_CHECKS]
+        if unknown:
+            print(
+                f"monitor: unknown check(s): {', '.join(unknown)} "
+                f"(choose from {', '.join(MONITOR_CHECKS)})",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+    else:
+        checks = MONITOR_CHECKS
+    if bool(args.ssh_user) != bool(args.ssh_identity):
+        print("monitor: --ssh-user and --ssh-identity go together", file=sys.stderr)
+        return EXIT_ERROR
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        profile = store.load()
+    except ProfileError as e:
+        print(f"monitor: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    with Inventory(home / "inventory.db") as inv, MonitorStore(home / "inventory.db") as mstore:
+        target = _monitor_gate_target(scope, inv)
+        if ks.engaged():
+            # Mirror the connector commands: the gate enforces the kill
+            # switch for tier 1+ only, but a frozen agent starts no
+            # monitoring run either. Refuse here, audited.
+            audit.append(
+                actor=who,
+                action="monitor_run",
+                tier=0,
+                target=target,
+                reason=args.reason,
+                result="denied:kill_switch",
+                details={"message": "kill switch is engaged"},
+            )
+            print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+            return EXIT_DENIED
+        engine = MonitorEngine(
+            inventory=inv,
+            store=mstore,
+            profile=profile,
+            scope=scope,
+            exclusions=Exclusions.from_profile(profile),
+            thresholds=thresholds,
+            actor=who,
+            tls_prober=SystemTlsProber(),
+            ssh_collector=SshCollector(SystemSshRunner(), default_secrets()),
+            resolver=SystemResolver(),
+        )
+        gate = Gate(monitor_registry(engine, args.reason), scope, audit, killswitch=ks)
+        res = gate.call(
+            "monitor_run",
+            actor=who,
+            target=target,
+            reason=args.reason,
+            checks=",".join(checks),
+            ssh_user=args.ssh_user or "",
+            ssh_identity=args.ssh_identity or "",
+        )
+    if not res.ok:
+        print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+        return EXIT_DENIED if res.outcome == "denied" else EXIT_ERROR
+    report = res.value
+    print(render_run(report))
+    # Monitor's own contract: 0 = no critical findings, 2 = a critical
+    # finding is active, 1 = the run itself failed (above).
+    return report.exit_code
+
+
+def _monitor_read(args: argparse.Namespace, home: Path) -> int:
+    if args.monitor_cmd == "digest" and args.days < 1:
+        print("monitor: --days must be at least 1", file=sys.stderr)
+        return EXIT_ERROR
+    title = "network"
+    store = ProfileStore(args.profile or home / "profile")
+    try:
+        profile = store.load()
+        title = str(profile.org.name.value) if profile.org.name.known else profile.meta.name
+    except ProfileError:
+        pass  # findings and digests render from stored data; names are already on them
+    try:
+        with MonitorStore(home / "inventory.db") as mstore:
+            if args.monitor_cmd == "findings":
+                active = mstore.active_findings()
+                stale = {f.id for f in active if mstore.is_stale(f)}
+                print(render_findings(active, stale))
+            else:
+                print(render_digest(mstore, days=args.days, now=datetime.now(UTC), title=title))
+    except sqlite3.Error as e:
+        print(f"monitor: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="it-agent", description="IT_Agent control CLI")
     p.add_argument("--home", help="state directory (default: $IT_AGENT_HOME or ~/.it-agent)")
@@ -918,6 +1046,30 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--profile", help="profile directory (default: <home>/profile)")
     rp.add_argument("--format", choices=("text", "json"), default="text")
 
+    mon = sub.add_parser("monitor", help="health monitoring: checks, findings, weekly digest")
+    msub = mon.add_subparsers(dest="monitor_cmd", required=True)
+    mrun = msub.add_parser(
+        "run",
+        help="run the health checks through the gate (Tier 0); "
+        "exit 0 = no critical findings, 2 = a critical finding is active, 1 = run failed",
+    )
+    mrun.add_argument(
+        "--only",
+        help="comma-separated subset of checks: cert,disk,patches,backup,dns,dhcp,uptime",
+    )
+    mrun.add_argument("--ssh-user", help="login name for the SSH checks (with --ssh-identity)")
+    mrun.add_argument(
+        "--ssh-identity",
+        help="secrets handle for the SSH key, e.g. env:ssh-monitor (with --ssh-user)",
+    )
+    mrun.add_argument("--reason", required=True)
+    mrun.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    mfind = msub.add_parser("findings", help="list currently active findings, grouped by severity")
+    mfind.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    mdig = msub.add_parser("digest", help="weekly digest as Markdown")
+    mdig.add_argument("--days", type=int, default=7, help="period to cover (default: 7)")
+    mdig.add_argument("--profile", help="profile directory (default: <home>/profile)")
+
     chk = sub.add_parser("scope", help="scope helpers")
     csub = chk.add_subparsers(dest="scope_cmd", required=True)
     cc = csub.add_parser("check", help="is a target in scope?")
@@ -990,6 +1142,8 @@ def main(argv: list[str] | None = None) -> int:
             return _interview(args, home, audit)
         if args.cmd == "report":
             return _report(args, home, audit)
+        if args.cmd == "monitor" and args.monitor_cmd in ("findings", "digest"):
+            return _monitor_read(args, home)
         if args.cmd == "discover" and args.discover_cmd == "drift":
             return _discover_drift(args, home)
         if args.cmd == "discover" and args.discover_cmd not in (
@@ -1031,6 +1185,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "discover":
             return _discover_sweep(args, home, scope, audit, ks)
+
+        if args.cmd == "monitor":
+            return _monitor_run(args, home, scope, audit, ks)
 
         # run
         try:

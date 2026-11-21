@@ -6,7 +6,7 @@ import pytest
 
 from conftest import FakeSshRunner, f, good_ssh_responses
 from it_agent.cli import main
-from it_agent.connectors.ssh import COMMANDS, SshOutput
+from it_agent.connectors.ssh import COMMANDS, FACT_COMMANDS, SshOutput
 from it_agent.discovery.inventory import Inventory
 from it_agent.discovery.sweep import Sighting
 from it_agent.killswitch import KillSwitch
@@ -69,7 +69,7 @@ def test_ssh_collects_facts_and_records_them(home, runner, capsys):
     with Inventory(home / "inventory.db") as inv:
         stored = inv.latest_host_facts("192.168.1.10")
     assert stored is not None and stored.hostname == "pve1" and stored.uptime_seconds == 123456
-    assert {c["argv"] for c in runner.calls} == set(COMMANDS.values())
+    assert {c["argv"] for c in runner.calls} == {COMMANDS[n] for n in FACT_COMMANDS}
 
 
 def test_ssh_json_format_is_structured(home, runner, capsys):

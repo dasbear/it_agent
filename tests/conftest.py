@@ -258,6 +258,69 @@ def nmap_fixture(name: str) -> bytes:
     return (Path(__file__).parent / "fixtures" / "nmap" / name).read_bytes()
 
 
+# --- monitor fakes -----------------------------------------------------------
+
+
+def cert_info(not_after, not_before=None, **kw):
+    """A CertInfo with explicit validity dates (tests pin 'now' themselves)."""
+    from datetime import UTC, datetime, timedelta
+
+    from it_agent.monitor.tls import CertInfo
+
+    return CertInfo(
+        subject=kw.get("subject", "CN = test.example"),
+        issuer=kw.get("issuer", "CN = Test CA"),
+        not_before=not_before or (datetime.now(UTC) - timedelta(days=1)),
+        not_after=not_after,
+        fingerprint=kw.get("fingerprint", "ab" * 32),
+        verified=kw.get("verified", False),
+    )
+
+
+class FakeTlsProber:
+    """A scripted TLS prober. Records every fetch so tests can prove what
+    was NOT probed. Unscripted targets raise TlsError, like a dead host."""
+
+    def __init__(self, certs=None, errors=None):
+        self.certs = certs or {}  # (host, port, server_name) -> CertInfo
+        self.errors = errors or {}  # (host, port, server_name) -> Exception
+        self.calls: list[tuple] = []
+
+    def fetch(self, host, port, server_name, timeout):
+        self.calls.append((host, port, server_name))
+        key = (host, port, server_name)
+        if key in self.errors:
+            raise self.errors[key]
+        if key in self.certs:
+            return self.certs[key]
+        from it_agent.monitor.tls import TlsError
+
+        raise TlsError(f"cannot reach {host}:{port}")
+
+
+class FakeResolver:
+    """A scripted DNS resolver: name -> IPs tuple, or a ResolutionError."""
+
+    def __init__(self, answers=None, errors=None):
+        self.answers = answers or {}
+        self.errors = errors or {}
+        self.calls: list[str] = []
+
+    def resolve_all(self, names):
+        from it_agent.monitor.resolve import ResolutionError
+
+        out = {}
+        for name in names:
+            self.calls.append(name)
+            if name in self.errors:
+                out[name] = self.errors[name]
+            elif name in self.answers:
+                out[name] = self.answers[name]
+            else:
+                out[name] = ResolutionError("does not resolve (gaierror)")
+        return out
+
+
 class FakeHttpRunner:
     """A scripted HTTP transport for the API connectors.
 
@@ -422,4 +485,7 @@ __all__ = [
     "FakeNmapRunner",
     "NmapResult",
     "nmap_fixture",
+    "FakeTlsProber",
+    "FakeResolver",
+    "cert_info",
 ]
