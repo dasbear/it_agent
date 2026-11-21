@@ -371,3 +371,112 @@ def test_jobs_failure_skips_only_the_jobs_evaluation(inv, store):
     assert evs["vmid-100"].severity == Severity.CRIT  # freshness still judged
     assert "backup-jobs" not in evs  # but the jobs question is left open
     assert any("job definitions could not be collected" in c.reason for c in out.coverage)
+
+
+# --- listing failures partitioned by storage status --------------------------
+#
+# Found live: the CIFS `nas` storage is inactive on two nodes, its archive
+# listing fails with HTTP 500 there, and the old all-or-nothing rule then
+# skipped the whole backup verdict even though every active storage had
+# listed fine. Failures confined to inactive storages now note the gap
+# and judge freshness from the listed storages; anything else still blocks.
+
+
+def storage_row(node, name, status, stype="dir"):
+    return (node, name, stype, status, None, None, None)
+
+
+def test_inactive_storage_listing_failure_still_judges_freshness(inv, store):
+    seed_collection(
+        inv,
+        ts_epoch=NOW_EPOCH,
+        guests=[guest(100), guest(101, name="db")],
+        backups=[archive(100, age_hours=500), archive(101, age_hours=1)],
+        jobs=[job()],
+        storages=[
+            storage_row("pve1", "local", "active"),
+            storage_row("pve", "nas", "inactive", "cifs"),
+            storage_row("pve3", "nas", "inactive", "cifs"),
+        ],
+        failures=[
+            "storage_content (pve/nas): http 500",
+            "storage_content (pve3/nas): http 500",
+        ],
+    )
+    out = check_backup(ctx(inv, store))
+    evs = by_subject(out)
+    assert evs["vmid-100"].severity == Severity.CRIT  # stale guest still judged
+    assert evs["vmid-101"].severity is None  # fresh guest still OK
+    notes = [c.reason for c in out.coverage if "inactive storage" in c.reason]
+    assert any("pve/nas" in r and "remaining storages" in r for r in notes)
+    assert any("pve3/nas" in r for r in notes)  # one note per failed storage
+
+
+def test_active_storage_listing_failure_still_blocks(inv, store):
+    seed_collection(
+        inv,
+        ts_epoch=NOW_EPOCH,
+        guests=[guest(100)],
+        backups=[archive(100, age_hours=500)],
+        jobs=[job()],
+        storages=[storage_row("pve1", "pbs", "active", "pbs")],
+        failures=["storage_content (pve1/pbs): http 500"],
+    )
+    out = check_backup(ctx(inv, store))
+    assert out.evaluations == []
+    assert any("incomplete" in c.reason for c in out.coverage)
+    assert not any("inactive storage" in c.reason for c in out.coverage)
+
+
+def test_mixed_inactive_and_active_listing_failures_block(inv, store):
+    seed_collection(
+        inv,
+        ts_epoch=NOW_EPOCH,
+        guests=[guest(100)],
+        backups=[archive(100, age_hours=500)],
+        jobs=[job()],
+        storages=[
+            storage_row("pve", "nas", "inactive", "cifs"),
+            storage_row("pve1", "pbs", "active", "pbs"),
+        ],
+        failures=[
+            "storage_content (pve/nas): http 500",
+            "storage_content (pve1/pbs): http 500",
+        ],
+    )
+    out = check_backup(ctx(inv, store))
+    assert out.evaluations == []  # one active failure is enough to block
+    assert any("incomplete" in c.reason for c in out.coverage)
+
+
+def test_unknown_status_listing_failure_blocks(inv, store):
+    seed_collection(
+        inv,
+        ts_epoch=NOW_EPOCH,
+        guests=[guest(100)],
+        backups=[archive(100, age_hours=500)],
+        jobs=[job()],
+        storages=[storage_row("pve1", "pbs", None, "pbs")],  # status not recorded
+        failures=["storage_content (pve1/pbs): http 500"],
+    )
+    out = check_backup(ctx(inv, store))
+    assert out.evaluations == []
+    assert any("incomplete" in c.reason for c in out.coverage)
+
+
+def test_node_storage_failure_blocks_even_with_inactive_failures(inv, store):
+    seed_collection(
+        inv,
+        ts_epoch=NOW_EPOCH,
+        guests=[guest(100)],
+        backups=[archive(100, age_hours=500)],
+        jobs=[job()],
+        storages=[storage_row("pve", "nas", "inactive", "cifs")],
+        failures=[
+            "storage_content (pve/nas): http 500",
+            "node_storage: http 500",
+        ],
+    )
+    out = check_backup(ctx(inv, store))
+    assert out.evaluations == []  # what storages pve3 has is unknown
+    assert any("incomplete" in c.reason for c in out.coverage)

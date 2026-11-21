@@ -98,8 +98,12 @@ Eventual customer: SMB.
       against the disk thresholds and per-guest backup freshness against
       `backup_warn_hours`/`backup_crit_hours` (48/96 by default). Where the
       data cannot support a judgement — a collection that predates backup
-      collection, a partially failed archive listing — the checks degrade
-      to a stated coverage gap, never an invented measurement.
+      collection, a partially failed archive listing on an active storage
+      — the checks degrade to a stated coverage gap, never an invented
+      measurement. (Listing failures confined to storages recorded as
+      inactive are noted per storage instead, and freshness is judged
+      from the listed storages: an inactive storage's archives are not
+      restorable right now anyway.)
 - [x] Alert dedupe and plain-English explanation
       Findings persist by (check, target, subject) in the inventory DB and
       alert only on activation, escalation, resolution and reactivation;
