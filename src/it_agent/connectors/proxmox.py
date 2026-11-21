@@ -477,7 +477,7 @@ class PveCollector:
             segment = _node_path_segment(node)
             if segment is None:
                 raise PveRefused("unusable node name; not building a path from it")
-            path = template.replace("{node}", segment)
+            path = path.replace("{node}", segment)
         if "{storage}" in template:
             segment = _storage_path_segment(storage)
             if segment is None:

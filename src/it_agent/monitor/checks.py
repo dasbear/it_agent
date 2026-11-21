@@ -23,11 +23,17 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 
 from it_agent.connectors.ssh import SshCollector, SshError, SshOutput
 from it_agent.discovery.exclusions import Exclusions
-from it_agent.discovery.inventory import Inventory
+from it_agent.discovery.inventory import (
+    Inventory,
+    PveBackupJobRecord,
+    PveBackupRecord,
+    PveCollectionRecord,
+    PveGuestRecord,
+)
 from it_agent.monitor.config import Thresholds
 from it_agent.monitor.model import Coverage, Evaluation, Severity
 from it_agent.monitor.resolve import ResolutionError, Resolver
@@ -465,20 +471,76 @@ def check_disk(ctx: Context) -> CheckOutcome:
         merged = _run_ssh_hosts(ctx, hosts, one)
         outcome.evaluations.extend(merged.evaluations)
         outcome.coverage.extend(merged.coverage)
-    # Proxmox storage usage is NOT checked in v1: the connector's API
-    # responses carry used/total, but the stored facts (pve_storages) do
-    # not record them, and this build does not extend the connector.
-    for target in ctx.inventory.proxmox_targets():
-        outcome.coverage.append(
-            Coverage(
-                "disk",
-                target,
-                "Proxmox storage usage is not checked: the stored Proxmox facts "
-                "do not include used/total per storage",
-                ctx.display_name(target),
-            )
-        )
+    _disk_proxmox(ctx, outcome)
     return outcome
+
+
+def _disk_proxmox(ctx: Context, outcome: CheckOutcome) -> None:
+    """Proxmox storage usage, from the usage stored per storage.
+
+    A storage whose collection recorded used/total is evaluated like
+    any other disk (same thresholds, subject ``node/storage``). A
+    storage without recorded usage — its status read failed, or the
+    collection predates usage collection — is coverage, never a
+    finding; when no storage of a target has usage at all, the
+    standing note says so, as it did before usage was collected.
+    A total of zero is not a measurement either (a status read that
+    reports no capacity cannot judge fullness).
+    """
+    for target in ctx.inventory.proxmox_targets():
+        record = ctx.inventory.latest_proxmox_facts(target)
+        if record is None:
+            continue
+        display = ctx.display_name(target)
+        missing: list[str] = []
+        for s in record.storages:
+            if s.used is None or s.total is None or s.total <= 0:
+                missing.append(f"{s.node}/{s.storage}")
+                continue
+            percent = round(100.0 * s.used / s.total, 1)
+            if percent >= ctx.thresholds.disk_crit_percent:
+                severity: Severity | None = Severity.CRIT
+            elif percent >= ctx.thresholds.disk_warn_percent:
+                severity = Severity.WARN
+            else:
+                severity = None
+            outcome.evaluations.append(
+                Evaluation(
+                    "disk",
+                    target,
+                    f"{s.node}/{s.storage}",
+                    severity,
+                    {
+                        "kind": "proxmox-storage",
+                        "node": s.node,
+                        "storage": s.storage,
+                        "percent": percent,
+                        "used": s.used,
+                        "total": s.total,
+                        "avail": s.avail,
+                    },
+                    display,
+                )
+            )
+        if not record.storages or len(missing) == len(record.storages):
+            outcome.coverage.append(
+                Coverage(
+                    "disk",
+                    target,
+                    "Proxmox storage usage is not checked: the stored Proxmox facts "
+                    "do not include used/total per storage",
+                    display,
+                )
+            )
+        elif missing:
+            outcome.coverage.append(
+                Coverage(
+                    "disk",
+                    target,
+                    "Proxmox storage usage is not recorded for: " + ", ".join(missing),
+                    display,
+                )
+            )
 
 
 # --- patches ------------------------------------------------------------------
@@ -558,16 +620,14 @@ def check_patches(ctx: Context) -> CheckOutcome:
 # --- backup -------------------------------------------------------------------
 
 
-def check_backup(ctx: Context) -> CheckOutcome:
-    """v1 is expectation-only, and honest about it.
+def _backup_profile_gap(ctx: Context, outcome: CheckOutcome) -> None:
+    """The standing gap for when no Proxmox data exists at all.
 
-    No collected data source records backup jobs or their results (the
-    Proxmox connector stores guests and storages, not backups), so there
-    is no freshness to measure and this check never fabricates one. When
-    the profile claims backups exist, the standing result is a coverage
-    gap — visible in every run and digest — not a per-host alarm.
+    Kept exactly as the original v1 behaved: when the profile claims
+    backups exist, the standing result is a coverage gap — visible in
+    every run and digest — not a per-host alarm, and never a
+    fabricated freshness.
     """
-    outcome = CheckOutcome()
     exists = ctx.profile.backup.exists
     if exists.known and exists.value is True:
         outcome.coverage.append(
@@ -591,6 +651,257 @@ def check_backup(ctx: Context) -> CheckOutcome:
             )
         )
     # exists is False or NOT_APPLICABLE: nothing claimed, nothing to verify.
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds")
+
+
+def _parse_ts(raw: str | None) -> datetime | None:
+    """An inventory timestamp as an aware datetime, or None.
+
+    A timestamp that will not parse (or carries no timezone) is not an
+    age signal at all — callers treat None as "unknown", never as
+    "brand new" or "ancient".
+    """
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _job_covers(job: PveBackupJobRecord, vmid: int) -> bool:
+    """An enabled job covers a guest when it takes all guests or lists it."""
+    return job.enabled and (job.all_guests or vmid in job.vmids)
+
+
+def _backup_guest(
+    ctx: Context,
+    target: str,
+    record: PveCollectionRecord,
+    guest: PveGuestRecord,
+    archives: list[PveBackupRecord],
+    first_seen: dict[tuple[str, int, str], str],
+    display: str,
+    outcome: CheckOutcome,
+) -> None:
+    th = ctx.thresholds
+    now = ctx.now
+    now_epoch = now.timestamp()
+    name = guest.name or f"VMID {guest.vmid}"
+    detail: dict = {
+        "guest": name,
+        "vmid": guest.vmid,
+        "node": guest.node,
+        "type": guest.type,
+    }
+    subject = f"vmid-{guest.vmid}"
+    if archives:
+        future = [b for b in archives if b.ctime > now_epoch]
+        past = [b for b in archives if b.ctime <= now_epoch]
+        if future:
+            detail["clock_skew"] = {
+                "future_archives": len(future),
+                "newest_future_archive": _iso(max(b.ctime for b in future)),
+            }
+        if not past:
+            # Every archive is dated in the future: the clock that
+            # stamped them cannot be trusted, so neither can freshness.
+            detail["kind"] = "clock-skew"
+            outcome.evaluations.append(
+                Evaluation("backup", target, subject, Severity.WARN, detail, display)
+            )
+            return
+        newest = max(past, key=lambda b: b.ctime)
+        age_seconds = int(now_epoch - newest.ctime)
+        age_hours = age_seconds / 3600.0
+        detail.update(
+            {
+                "kind": "freshness",
+                "archives": len(archives),
+                "last_backup": _iso(newest.ctime),
+                "last_backup_volid": newest.volid,
+                "age_seconds": age_seconds,
+                "age_hours": round(age_hours, 1),
+                "warn_hours": th.backup_warn_hours,
+                "crit_hours": th.backup_crit_hours,
+            }
+        )
+        if age_hours >= th.backup_crit_hours:
+            severity: Severity | None = Severity.CRIT
+        elif age_hours >= th.backup_warn_hours:
+            severity = Severity.WARN
+        else:
+            severity = None
+        outcome.evaluations.append(Evaluation("backup", target, subject, severity, detail, display))
+        return
+    # No archives at all for this guest.
+    seen_raw = first_seen.get((guest.node, guest.vmid, guest.type))
+    seen_at = _parse_ts(seen_raw)
+    age_hours = (now - seen_at).total_seconds() / 3600.0 if seen_at is not None else None
+    detail.update(
+        {
+            "kind": "no-backup",
+            "archives": 0,
+            "first_seen": seen_raw,
+            "guest_age_hours": round(age_hours, 1) if age_hours is not None else None,
+            "covered_by_job": any(_job_covers(j, guest.vmid) for j in record.backup_jobs),
+            "warn_hours": th.backup_warn_hours,
+        }
+    )
+    # Grace: a guest younger than the warn window may simply not have
+    # reached its first scheduled backup yet, so it is observed, not
+    # flagged. With no age signal at all there is no basis for grace —
+    # warn, rather than silently pass a guest that may never have been
+    # backed up.
+    severity = Severity.WARN if age_hours is None or age_hours >= th.backup_warn_hours else None
+    outcome.evaluations.append(Evaluation("backup", target, subject, severity, detail, display))
+
+
+def _backup_target(ctx: Context, target: str, outcome: CheckOutcome) -> None:
+    record = ctx.inventory.latest_proxmox_facts(target)
+    if record is None:
+        return
+    display = ctx.display_name(target)
+    if not record.backup_data:
+        # The latest collection predates backup collection: its empty
+        # backup lists mean "not looked", and must not be read as
+        # "looked, and there was nothing".
+        outcome.coverage.append(
+            Coverage(
+                "backup",
+                target,
+                "the latest Proxmox collection for this target predates backup "
+                "collection, so backup status is unverified; re-run the Proxmox "
+                "collection to enable backup checks",
+                display,
+            )
+        )
+        return
+    if any(f.startswith(("storage_content", "node_storage")) for f in record.failures):
+        # Part of the archive picture is missing: the newest archive
+        # might be sitting on the storage that failed. Freshness is
+        # not evaluated rather than guessed.
+        outcome.coverage.append(
+            Coverage(
+                "backup",
+                target,
+                "the backup archive listing for this target is incomplete (part "
+                "of the collection failed); backup freshness is not evaluated",
+                display,
+            )
+        )
+        return
+    jobs_failed = any(f.startswith("backup_jobs") for f in record.failures)
+    if jobs_failed:
+        outcome.coverage.append(
+            Coverage(
+                "backup",
+                target,
+                "backup job definitions could not be collected for this target; "
+                "the scheduled-jobs evaluation is skipped",
+                display,
+            )
+        )
+    guests = [g for g in record.guests if not g.template]
+    first_seen = ctx.inventory.proxmox_guest_first_seen(target)
+    archives_by_vmid: dict[int, list[PveBackupRecord]] = {}
+    for b in record.backups:
+        if b.vmid is not None:
+            archives_by_vmid.setdefault(b.vmid, []).append(b)
+    for guest in guests:
+        _backup_guest(
+            ctx,
+            target,
+            record,
+            guest,
+            archives_by_vmid.get(guest.vmid, []),
+            first_seen,
+            display,
+            outcome,
+        )
+    # Archives for a VMID no current guest has are history, not a
+    # problem: an observation, never a finding.
+    known_vmids = {g.vmid for g in record.guests}
+    for vmid in sorted(archives_by_vmid):
+        if vmid in known_vmids:
+            continue
+        archs = archives_by_vmid[vmid]
+        outcome.evaluations.append(
+            Evaluation(
+                "backup",
+                target,
+                f"orphaned-vmid-{vmid}",
+                None,
+                {
+                    "kind": "orphaned-archives",
+                    "vmid": vmid,
+                    "archives": len(archs),
+                    "newest_archive": _iso(max(a.ctime for a in archs)),
+                },
+                display,
+            )
+        )
+    if not jobs_failed:
+        enabled = [j for j in record.backup_jobs if j.enabled]
+        severity = Severity.WARN if guests and not enabled else None
+        outcome.evaluations.append(
+            Evaluation(
+                "backup",
+                target,
+                "backup-jobs",
+                severity,
+                {
+                    "kind": "no-scheduled-jobs" if severity else "jobs-ok",
+                    "jobs_defined": len(record.backup_jobs),
+                    "jobs_enabled": len(enabled),
+                    "guests": len(guests),
+                },
+                display,
+            )
+        )
+
+
+def check_backup(ctx: Context) -> CheckOutcome:
+    """Backup freshness, measured from collected Proxmox data.
+
+    Per target (a Proxmox API endpoint), from its latest collection:
+
+    * Each non-template guest is judged by the newest backup archive
+      carrying its VMID, across all storages: at or past
+      ``backup_warn_hours`` old it warns, at or past
+      ``backup_crit_hours`` it is critical.
+    * Archives dated in the future are clock skew, not freshness: they
+      are recorded in the detail and excluded, freshness is judged by
+      the newest archive that is not future-dated, and a guest with
+      *only* future-dated archives warns — its freshness cannot be
+      verified at all.
+    * A guest with no archives warns once it has been in the inventory
+      longer than ``backup_warn_hours`` (the grace window for a new
+      guest's first scheduled backup), measured from the earliest
+      collection that recorded it. With no age signal, it warns: no
+      basis for grace.
+    * No enabled backup job while guests exist is one cluster-level
+      warning (subject ``backup-jobs``), whether the jobs are missing
+      entirely or all disabled.
+    * Templates need no backups and are excluded; archives whose VMID
+      belongs to no current guest are observations only.
+
+    Collections that predate backup collection, and collections whose
+    archive listing partially failed, degrade to coverage — the check
+    never guesses. With no Proxmox data at all, the original standing
+    profile gap is reported instead.
+    """
+    outcome = CheckOutcome()
+    targets = ctx.inventory.proxmox_targets()
+    if not targets:
+        _backup_profile_gap(ctx, outcome)
+        return outcome
+    for target in targets:
+        _backup_target(ctx, target, outcome)
     return outcome
 
 

@@ -84,3 +84,42 @@ def test_disk_ordering_violation_is_loud(tmp_path):
     p.write_text("disk_warn_percent: 95\ndisk_crit_percent: 95\n")
     with pytest.raises(MonitorConfigError, match="disk_warn_percent"):
         load_thresholds(p)
+
+
+# --- backup thresholds -------------------------------------------------------
+
+
+def test_backup_threshold_defaults():
+    assert THRESHOLDS.backup_warn_hours == 48
+    assert THRESHOLDS.backup_crit_hours == 96
+
+
+def test_backup_threshold_overrides_merge(tmp_path):
+    p = tmp_path / "monitor.yaml"
+    p.write_text("backup_warn_hours: 24\n")
+    th = load_thresholds(p)
+    assert th.backup_warn_hours == 24 and th.backup_crit_hours == 96
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "backup_warn_hours: 96\n",  # equal to crit: not below it
+        "backup_warn_hours: 100\n",  # past crit
+        "backup_crit_hours: 48\n",  # equal to warn
+        "backup_crit_hours: 10\n",  # below warn
+    ],
+)
+def test_backup_threshold_ordering_is_loud(tmp_path, text):
+    p = tmp_path / "monitor.yaml"
+    p.write_text(text)
+    with pytest.raises(MonitorConfigError, match="backup_warn_hours"):
+        load_thresholds(p)
+
+
+@pytest.mark.parametrize("key", ["backup_warn_hours", "backup_crit_hours"])
+def test_backup_threshold_out_of_range_is_loud(tmp_path, key):
+    p = tmp_path / "monitor.yaml"
+    p.write_text(f"{key}: 0\n")
+    with pytest.raises(MonitorConfigError, match="must be between"):
+        load_thresholds(p)

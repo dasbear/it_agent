@@ -92,10 +92,14 @@ Eventual customer: SMB.
       DNS resolves sighting/profile/NPM names against recorded expectations.
       DHCP is inventory-only (MAC conflicts across the last two sweeps, pool
       usage). Uptime spots reboots against the previous observation.
-      v1 limits, stated rather than hidden: Proxmox storage usage is not
-      checked (the stored facts carry no used/total), and backup status is a
-      standing coverage gap, not a measurement — no collected source records
-      backup jobs, so freshness is reported as unverifiable, never invented.
+      Proxmox storage usage and backup status are measured from collected
+      data: the connector records per-storage used/total and every backup
+      archive and job definition, and the monitor judges storage fullness
+      against the disk thresholds and per-guest backup freshness against
+      `backup_warn_hours`/`backup_crit_hours` (48/96 by default). Where the
+      data cannot support a judgement — a collection that predates backup
+      collection, a partially failed archive listing — the checks degrade
+      to a stated coverage gap, never an invented measurement.
 - [x] Alert dedupe and plain-English explanation
       Findings persist by (check, target, subject) in the inventory DB and
       alert only on activation, escalation, resolution and reactivation;
