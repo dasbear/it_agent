@@ -146,7 +146,10 @@ person").
 - [x] `enroll ssh` — guided SSH key enrollment: key generation, secrets
   wiring, host-key trust, per-host authorization, verification
 - [ ] Guided install (no terminal steps for the operator)
-- [ ] Scope creation in plain language
+- [x] Scope creation in plain language — `it-agent enroll scope`: plain-language
+  wizard that turns everyday addresses, shorthand ranges, profile suggestions,
+  and named computers into a validated `scope.yaml` with review, confirmation,
+  and audit logging
 - [ ] Credential walkthroughs (Proxmox token)
 - [ ] Digest scheduling
 **Done when:** a non-technical operator can complete setup unaided.
