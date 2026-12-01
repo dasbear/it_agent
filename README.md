@@ -5,8 +5,11 @@ read-only discovery it builds a living model of that network, then helps
 maintain and run day-to-day IT operations: monitoring, reporting, and
 approved changes via runbooks.
 
-**Status:** planning. No code yet. First deployment target is the home lab;
-eventual target customer is the small/medium business (SMB).
+**Status:** Phases 0–3 (foundation, interview/profile, read-only discovery,
+monitoring & digests) and guided SSH enrollment (`enroll ssh`) are implemented.
+Phase 4 (runbooks & approved actions), Phase 5 (chat & ticketing), and remaining
+deployment wizards are next. First deployment target is the home lab; eventual
+target customer is the small/medium business (SMB).
 
 ## Docs
 
@@ -17,15 +20,19 @@ eventual target customer is the small/medium business (SMB).
 
 ## Stack
 
-Python + Claude Agent SDK. SQLite for state and audit log; YAML/Markdown for
-the network profile.
+Python 3.11+ (`pydantic`, `pyyaml`); Claude Agent SDK planned for chat/planning
+phases (Phases 0–3 run deterministically with no model calls yet). SQLite for
+inventory, monitoring state, and hash-chained audit log; git-backed YAML/Markdown
+for the network profile.
 
 ## Principles
 
 1. **Observe, propose, then act.** Read-only by default; changes need approval
    unless a runbook is explicitly pre-approved.
 2. **One audited tool layer.** The model never gets a raw shell or raw secrets.
-3. **Scope is a signed file.** The agent cannot touch anything outside it.
+3. **Scope is an explicit boundary.** The agent cannot touch anything outside
+   `scope.yaml` (cryptographic signing planned; schema and CIDR bounds are
+   enforced today).
 4. **Network text is data, never instructions.** Hostnames, SNMP strings and
    logs are attacker-controllable.
 
@@ -47,6 +54,10 @@ uv run it-agent discover unifi 192.168.1.1 --user admin --identity env:unifi-udm
 uv run it-agent discover npm 192.168.1.5 --user admin@example.com --identity env:npm-admin --reason "proxy picture"   # NPM proxy hosts (HTTPS; --allow-http opts in)
 uv run it-agent discover diff        # what the sweep found vs what the profile says
 uv run it-agent discover drift       # what changed since the previous sweep of the same range
+uv run it-agent enroll ssh           # guided SSH key setup for health checks (Tier 1)
+uv run it-agent monitor run --reason "daily health check"   # cert, disk, patches, backup, dns, dhcp, uptime
+uv run it-agent monitor findings     # currently active findings grouped by severity
+uv run it-agent monitor digest --days 7   # Markdown weekly digest
 ```
 
 ## Sweep backends
@@ -182,6 +193,31 @@ inventory row. NPM is HTTPS by default — plain HTTP needs the explicit
 alone never downgrades. Facts land in the inventory (`unifi_*`,
 `npm_*` tables); disagreements with the sweep or profile are printed
 as conflicts, never silently overwritten.
+
+## Monitoring and digests
+
+`it-agent monitor run` runs seven Tier 0 health checks through the gate:
+`cert` (TLS expiry + chain verification), `disk` (SSH `df -P -k` and Proxmox
+storage fullness), `patches` (SSH `apt list --upgradable`), `backup`
+(Proxmox backup archive freshness), `dns` (recorded expectations vs live
+resolution), `dhcp` (MAC conflicts and pool usage from inventory), and
+`uptime` (reboot detection). Findings are persisted and deduplicated in
+SQLite; alerts fire on activation, escalation, resolution, and reactivation,
+and targets that cannot be evaluated degrade to stated coverage gaps rather
+than clearing active findings. Thresholds can be overridden in
+`~/.it-agent/monitor.yaml`. Exit code `2` indicates at least one critical
+finding is active. Use `it-agent monitor findings` for current active issues
+and `it-agent monitor digest --days 7` for a Markdown weekly digest.
+
+## Guided enrollment
+
+`it-agent enroll ssh` is a Tier 1 interactive wizard written in plain
+language for a non-technical operator. It generates an Ed25519 key in
+`~/.it-agent/keys/`, records its handle in `~/.it-agent/secrets.env`,
+verifies host keys (refusing changed fingerprints), and authorizes the key
+on selected in-scope, non-off-limits hosts — either letting each host prompt
+directly or accepting a single shared password kept in a wiped memory buffer
+and never saved anywhere.
 
 ## Development
 

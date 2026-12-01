@@ -1,7 +1,7 @@
 # Decision 0001 — Scanning and CMDB: build vs use existing tools
 
 Date: 2026-11-17
-Status: Proposed (draft for operator review)
+Status: Accepted (implemented — Nmap backend merged in Phase 2)
 
 ## Context
 
