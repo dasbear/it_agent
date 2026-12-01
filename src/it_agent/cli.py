@@ -46,9 +46,23 @@ from it_agent.monitor.render import render_digest, render_findings, render_run
 from it_agent.monitor.resolve import SystemResolver
 from it_agent.monitor.tls import SystemTlsProber
 from it_agent.monitor.tools import monitor_registry
-from it_agent.profile import ProfileError, ProfileStore
+from it_agent.profile import Profile, ProfileError, ProfileStore
 from it_agent.report import build_report, render_json, render_text
 from it_agent.report.render import clean
+from it_agent.runbooks import (
+    RunbookEngine,
+    RunbookError,
+    RunbookRefused,
+    RunbookStore,
+    load_catalog,
+    load_preapproved,
+    render_catalog,
+    render_execution,
+    render_plan,
+    render_plan_json,
+    render_plans_table,
+    render_runbook,
+)
 from it_agent.scope import Scope, ScopeError, load_scope
 from it_agent.secrets import default_secrets
 from it_agent.tools.builtin import registry
@@ -1000,6 +1014,177 @@ def _monitor_read(args: argparse.Namespace, home: Path) -> int:
     return EXIT_OK
 
 
+def _load_runbook_catalog_and_preapproved(home: Path):
+    catalog = load_catalog(home / "runbooks")
+    preapproved = load_preapproved(home / "runbooks.yaml", catalog)
+    return catalog, preapproved
+
+
+def _runbook_read(args: argparse.Namespace, home: Path, audit: AuditLog, ks: KillSwitch) -> int:
+    try:
+        catalog, preapproved = _load_runbook_catalog_and_preapproved(home)
+    except RunbookError as e:
+        print(f"runbook: {e}", file=sys.stderr)
+        return EXIT_ERROR
+
+    cmd = args.runbook_cmd
+    if cmd == "list":
+        print(render_catalog(catalog, preapproved))
+        return EXIT_OK
+    if cmd == "show":
+        rb = catalog.get(args.runbook_id)
+        if rb is None:
+            print(f"runbook: unknown runbook {args.runbook_id!r}", file=sys.stderr)
+            return EXIT_ERROR
+        print(render_runbook(rb, preapproved=rb.id in preapproved))
+        return EXIT_OK
+
+    try:
+        with RunbookStore(home / "runbooks.db") as rstore:
+            if cmd == "plans":
+                plans = rstore.list_plans(status=args.status)
+                print(render_plans_table(plans))
+                return EXIT_OK
+            if cmd == "inspect":
+                plan = rstore.get_plan(args.plan_id)
+                if plan is None:
+                    print(f"runbook: no change plan with id {args.plan_id}", file=sys.stderr)
+                    return EXIT_ERROR
+                execs = rstore.executions_for(plan.id)
+                print(
+                    render_plan_json(plan, execs)
+                    if args.format == "json"
+                    else render_plan(plan, execs)
+                )
+                return EXIT_OK
+            if cmd in ("approve", "reject"):
+                # Approval and rejection operate on an already-persisted plan.
+                engine = RunbookEngine(
+                    catalog=catalog,
+                    store=rstore,
+                    scope=Scope(),
+                    profile=Profile(),
+                    audit=audit,
+                    ssh_runner=SystemSshRunner(),
+                    secrets=default_secrets(),
+                    killswitch=ks,
+                    preapproved=preapproved,
+                )
+                if cmd == "approve":
+                    plan = engine.approve(
+                        args.plan_id,
+                        approved_by=args.approved_by,
+                        actor=_operator(),
+                        reason=args.reason,
+                    )
+                    print(render_plan(plan))
+                    return EXIT_OK
+                plan = engine.reject(args.plan_id, actor=_operator(), reason=args.reason)
+                print(render_plan(plan))
+                return EXIT_OK
+    except RunbookRefused as e:
+        print(f"denied: {e}", file=sys.stderr)
+        return EXIT_DENIED
+    except (RunbookError, ProfileError, sqlite3.Error) as e:
+        print(f"runbook: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_OK
+
+
+def _runbook_scoped(
+    args: argparse.Namespace, home: Path, scope: Scope, audit: AuditLog, ks: KillSwitch
+) -> int:
+    try:
+        catalog, preapproved = _load_runbook_catalog_and_preapproved(home)
+        profile = ProfileStore(args.profile or home / "profile").load()
+    except (RunbookError, ProfileError) as e:
+        print(f"runbook: {e}", file=sys.stderr)
+        return EXIT_ERROR
+
+    who = _operator()
+    inv_path = home / "inventory.db"
+    inv_ctx = Inventory(inv_path) if inv_path.exists() else None
+    try:
+        with RunbookStore(home / "runbooks.db") as rstore:
+            engine = RunbookEngine(
+                catalog=catalog,
+                store=rstore,
+                scope=scope,
+                profile=profile,
+                audit=audit,
+                ssh_runner=SystemSshRunner(),
+                secrets=default_secrets(),
+                killswitch=ks,
+                inventory=inv_ctx,
+                preapproved=preapproved,
+            )
+            cmd = args.runbook_cmd
+            if cmd == "plan":
+                try:
+                    params = _parse_kv(args.param)
+                except argparse.ArgumentTypeError as e:
+                    print(e, file=sys.stderr)
+                    return EXIT_ERROR
+                plan = engine.propose(
+                    args.runbook_id,
+                    target=args.target,
+                    params=params,
+                    reason=args.reason,
+                    actor=who,
+                    urgent=args.urgent,
+                    allow_unresolved=args.allow_unresolved,
+                )
+                print(render_plan_json(plan) if args.format == "json" else render_plan(plan))
+                return EXIT_OK
+
+            if cmd == "apply":
+                res = engine.apply(
+                    args.plan_id,
+                    actor=who,
+                    ssh_user=args.ssh_user,
+                    ssh_identity=args.ssh_identity,
+                    port=args.port,
+                    dry_run=args.dry_run,
+                    auto_rollback=not args.no_auto_rollback,
+                    allow_unresolved=args.allow_unresolved,
+                )
+            else:  # rollback
+                res = engine.rollback(
+                    args.plan_id,
+                    actor=who,
+                    approved_by=args.approved_by,
+                    reason=args.reason,
+                    ssh_user=args.ssh_user,
+                    ssh_identity=args.ssh_identity,
+                    port=args.port,
+                    allow_unresolved=args.allow_unresolved,
+                )
+    except RunbookRefused as e:
+        print(f"denied: {e}", file=sys.stderr)
+        return EXIT_DENIED
+    except (RunbookError, sqlite3.Error) as e:
+        print(f"runbook: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        if inv_ctx is not None:
+            inv_ctx.close()
+
+    if not res.ok:
+        print(f"{res.outcome}: {res.code}: {res.message}", file=sys.stderr)
+        if res.outcome == "denied":
+            return EXIT_DENIED
+        if res.code == "RunbookRefused":
+            return EXIT_DENIED
+        return EXIT_ERROR if res.code in ("SecretError", "SshRefused") else EXIT_TOOL_ERROR
+
+    exec_res = res.value
+    if args.format == "json":
+        print(json.dumps(exec_res.to_dict(), indent=2))
+    else:
+        print(render_execution(exec_res))
+    return EXIT_OK if exec_res.ok else EXIT_ERROR
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="it-agent", description="IT_Agent control CLI")
     p.add_argument("--home", help="state directory (default: $IT_AGENT_HOME or ~/.it-agent)")
@@ -1215,6 +1400,87 @@ def build_parser() -> argparse.ArgumentParser:
     csub = chk.add_subparsers(dest="scope_cmd", required=True)
     cc = csub.add_parser("check", help="is a target in scope?")
     cc.add_argument("target")
+
+    rb = sub.add_parser(
+        "runbook", help="declarative runbooks: plan, approve, dry-run, apply, rollback"
+    )
+    rsub = rb.add_subparsers(dest="runbook_cmd", required=True)
+    rsub.add_parser("list", help="list available runbooks")
+    rshow = rsub.add_parser(
+        "show", help="show a runbook's preconditions, steps, verify and rollback"
+    )
+    rshow.add_argument("runbook_id")
+    rplans = rsub.add_parser("plans", help="list staged change plans")
+    rplans.add_argument(
+        "--status",
+        choices=(
+            "proposed",
+            "approved",
+            "rejected",
+            "applied",
+            "failed",
+            "rolled_back",
+            "rollback_failed",
+        ),
+    )
+    rinsp = rsub.add_parser("inspect", help="inspect a change plan and its execution history")
+    rinsp.add_argument("plan_id", type=int)
+    rinsp.add_argument("--format", choices=("text", "json"), default="text")
+
+    rplan = rsub.add_parser("plan", help="propose a change plan with blast radius and window check")
+    rplan.add_argument("runbook_id")
+    rplan.add_argument("target", help="IP address or hostname inside the scope")
+    rplan.add_argument("--reason", required=True)
+    rplan.add_argument("--param", action="append", default=[], metavar="K=V")
+    rplan.add_argument(
+        "--urgent",
+        action="store_true",
+        help="override maintenance-window enforcement (recorded in the plan and audit log)",
+    )
+    rplan.add_argument("--allow-unresolved", action="store_true")
+    rplan.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    rplan.add_argument("--format", choices=("text", "json"), default="text")
+
+    rappr = rsub.add_parser("approve", help="approve a proposed change plan (separate approver)")
+    rappr.add_argument("plan_id", type=int)
+    rappr.add_argument("--approved-by", required=True, help="human approver name (never the actor)")
+    rappr.add_argument("--reason", default="operator approved change plan")
+
+    rrej = rsub.add_parser("reject", help="reject a proposed or approved change plan")
+    rrej.add_argument("plan_id", type=int)
+    rrej.add_argument("--reason", required=True)
+
+    rapply = rsub.add_parser(
+        "apply", help="execute an approved (or pre-approved Tier 2) plan, or --dry-run any plan"
+    )
+    rapply.add_argument("plan_id", type=int)
+    rapply.add_argument("--ssh-user", required=True)
+    rapply.add_argument("--ssh-identity", required=True, help="secrets handle, e.g. env:SSH_KEY")
+    rapply.add_argument("--port", type=int, default=22)
+    rapply.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="run preconditions and dry-run previews only; make no changes",
+    )
+    rapply.add_argument(
+        "--no-auto-rollback",
+        action="store_true",
+        help="do not automatically run rollback steps if execution or verification fails",
+    )
+    rapply.add_argument("--allow-unresolved", action="store_true")
+    rapply.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    rapply.add_argument("--format", choices=("text", "json"), default="text")
+
+    rback = rsub.add_parser("rollback", help="manually execute a plan's rollback steps (Tier 1)")
+    rback.add_argument("plan_id", type=int)
+    rback.add_argument("--approved-by", required=True)
+    rback.add_argument("--reason", required=True)
+    rback.add_argument("--ssh-user", required=True)
+    rback.add_argument("--ssh-identity", required=True)
+    rback.add_argument("--port", type=int, default=22)
+    rback.add_argument("--allow-unresolved", action="store_true")
+    rback.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    rback.add_argument("--format", choices=("text", "json"), default="text")
     return p
 
 
@@ -1285,6 +1551,15 @@ def main(argv: list[str] | None = None) -> int:
             return _report(args, home, audit)
         if args.cmd == "monitor" and args.monitor_cmd in ("findings", "digest"):
             return _monitor_read(args, home)
+        if args.cmd == "runbook" and args.runbook_cmd in (
+            "list",
+            "show",
+            "plans",
+            "inspect",
+            "approve",
+            "reject",
+        ):
+            return _runbook_read(args, home, audit, ks)
         if args.cmd == "discover" and args.discover_cmd == "drift":
             return _discover_drift(args, home)
         if args.cmd == "discover" and args.discover_cmd not in (
@@ -1332,6 +1607,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "monitor":
             return _monitor_run(args, home, scope, audit, ks)
+
+        if args.cmd == "runbook":
+            return _runbook_scoped(args, home, scope, audit, ks)
 
         # run
         try:
