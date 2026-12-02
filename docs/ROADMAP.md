@@ -122,13 +122,34 @@ Eventual customer: SMB.
   first post-merge `monitor run` against the real inventory.
 
 ## Phase 4 — Runbooks and approved actions (3 wks)
-- [ ] Runbook format: trigger, preconditions, steps, verify, rollback
-- [ ] Propose -> approve -> execute -> verify -> log, with dry-run for all
-- [ ] Blast-radius estimate from the dependency map
-- [ ] Maintenance-window enforcement
-- [ ] First 5–10 runbooks: restart service, renew cert, DHCP reservation,
+- [x] Runbook format: trigger, preconditions, steps, verify, rollback
+      Declarative models and strict YAML loader (`src/it_agent/runbooks/model.py`):
+      parameterized fixed-argv templates (never a shell), strict parameter
+      validators (`service`, `domain`, `user`, `ipv4`, `mac`, `hostname`, `path`,
+      `slug`), and custom operator runbooks under `~/.it-agent/runbooks/*.yaml`.
+- [x] Propose -> approve -> execute -> verify -> log, with dry-run for all
+      Staged CLI workflow (`it-agent runbook list|show|plan|plans|inspect|approve|reject|apply|rollback`)
+      persisted in SQLite (`runbooks.db`), executed through `Gate` (Tier 0 dry-run,
+      Tier 1 approval-gated apply/rollback, Tier 2 pre-approved allowlist via
+      `runbooks.yaml`), with automatic rollback on step or verification failure
+      and manual rollback support.
+- [x] Blast-radius estimate from the dependency map
+      Walks `profile.systems.hosts` (`runs_on` hierarchy), `profile.systems.services`
+      (criticality, internet exposure), and inventory Proxmox guests / NPM proxy
+      forwards before approval (`src/it_agent/runbooks/blast_radius.py`).
+- [x] Maintenance-window enforcement
+      Evaluates `profile.ops.maintenance_windows` (including timezones and
+      overnight wrap-around windows); non-urgent changes are blocked outside a
+      window unless explicitly planned with `--urgent` (recorded in the plan and
+      audit log).
+- [x] First 5–10 runbooks: restart service, renew cert, DHCP reservation,
       patch host, add/remove user, rotate logs, etc.
+      7 built-in runbooks in `src/it_agent/runbooks/catalog.py`:
+      `restart-service`, `renew-cert`, `rotate-logs`, `patch-host`, `add-user`,
+      `lock-user`, `dhcp-reservation`.
 - **Done when:** a full approve/execute/verify/rollback cycle works on a lab VM.
+  Code and end-to-end tests are complete; live proof happens on the first lab
+  VM run (`add-user` or `restart-service`).
 
 ## Phase 5 — Chat and ticketing (2 wks)
 - [ ] Chat interface ("why is wifi slow in building B?") backed by read tools
