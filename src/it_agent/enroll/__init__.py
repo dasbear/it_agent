@@ -4,6 +4,11 @@ The operator answers plain questions; the wizard does every mechanic.
 See ``enroll.wizard`` for the flow and its safety rails.
 """
 
+from it_agent.enroll.scope_wizard import (
+    ScopeEnrollWizard,
+    ScopeWizardResult,
+    suggest_networks_from_profile,
+)
 from it_agent.enroll.system import (
     EnrollSystemError,
     FedCopyResult,
@@ -32,6 +37,9 @@ __all__ = [
     "HostOutcome",
     "PasswordHolder",
     "ScannedKey",
+    "ScopeEnrollWizard",
+    "ScopeWizardResult",
     "SystemEnrollOps",
     "enroll_registry",
+    "suggest_networks_from_profile",
 ]

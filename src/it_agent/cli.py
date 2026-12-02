@@ -35,7 +35,13 @@ from it_agent.discovery import (
 )
 from it_agent.discovery.probe import SystemProber
 from it_agent.discovery.tools import discovery_registry
-from it_agent.enroll import CandidateHost, EnrollWizard, SystemEnrollOps, enroll_registry
+from it_agent.enroll import (
+    CandidateHost,
+    EnrollWizard,
+    ScopeEnrollWizard,
+    SystemEnrollOps,
+    enroll_registry,
+)
 from it_agent.gate import Gate
 from it_agent.interview import Interview, InterviewState
 from it_agent.interview.session import run_session
@@ -879,6 +885,102 @@ def _enroll_ssh(
     return EXIT_OK
 
 
+def _enroll_scope(args: argparse.Namespace, home: Path, audit: AuditLog, ks: KillSwitch) -> int:
+    who = _operator()
+    scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
+    reason = args.reason or "setting up the network boundary list"
+    if ks.engaged():
+        audit.append(
+            actor=who,
+            action="scope_enroll",
+            tier=1,
+            target=str(scope_path),
+            reason=reason,
+            result="denied:kill_switch",
+            details={"message": "kill switch is engaged"},
+        )
+        print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+        return EXIT_DENIED
+    if not sys.stdin.isatty():
+        audit.append(
+            actor=who,
+            action="scope_enroll",
+            tier=1,
+            target=str(scope_path),
+            reason=reason,
+            result="denied:non_interactive",
+            details={"message": "scope setup needs an interactive terminal"},
+        )
+        print(
+            "This setup needs a person at the keyboard to review and confirm the boundary list. "
+            "Run `it-agent enroll scope` in a terminal window.",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    approved_by = args.approved_by
+    if not approved_by:
+        try:
+            approved_by = input(
+                "Before we start: who is approving this boundary list? "
+                "Type your name — it goes in the record.\n> "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nStopped — nothing was changed.")
+            return EXIT_ERROR
+        if not approved_by:
+            print(
+                "I need a name for the record before we start. Nothing was changed.",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+    if approved_by == who:
+        audit.append(
+            actor=who,
+            action="scope_enroll",
+            tier=1,
+            target=str(scope_path),
+            reason=reason,
+            result="denied:self_approval",
+            details={"approved_by": approved_by, "message": "actor cannot approve its own action"},
+        )
+        print("denied: self_approval: the actor cannot approve its own action", file=sys.stderr)
+        return EXIT_DENIED
+
+    existing = None
+    if scope_path.exists():
+        try:
+            existing = load_scope(scope_path)
+        except (OSError, ScopeError):
+            print(
+                f"Note: the existing file at {scope_path} couldn't be read, "
+                "so we'll build a fresh one."
+            )
+
+    profile = None
+    profile_dir = Path(args.profile) if args.profile else home / "profile"
+    if profile_dir.exists():
+        try:
+            profile = ProfileStore(profile_dir).load()
+        except ProfileError:
+            profile = None
+
+    wizard = ScopeEnrollWizard(
+        scope_path=scope_path,
+        audit=audit,
+        actor=who,
+        approved_by=approved_by,
+        reason=reason,
+        existing=existing,
+        profile=profile,
+    )
+    try:
+        wizard.run()
+    except (OSError, ScopeError) as e:
+        print(f"enroll scope: {e}", file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_OK
+
+
 def _monitor_gate_target(scope: Scope, inv: Inventory) -> str:
     """What a monitor run is 'about' for the gate's scope check.
 
@@ -1210,6 +1312,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="name of the person approving this setup (goes in the record; asked for if not given)",
     )
     es.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    esc = esub.add_parser(
+        "scope",
+        help="set up the boundary list of networks and computers the agent may touch, "
+        "in plain language",
+    )
+    esc.add_argument("--reason", help="why this boundary list is being set up (goes in the record)")
+    esc.add_argument(
+        "--approved-by",
+        help="name of the person approving this boundary list "
+        "(goes in the record; asked for if not given)",
+    )
+    esc.add_argument("--profile", help="profile directory (default: <home>/profile)")
 
     chk = sub.add_parser("scope", help="scope helpers")
     csub = chk.add_subparsers(dest="scope_cmd", required=True)
@@ -1283,6 +1397,8 @@ def main(argv: list[str] | None = None) -> int:
             return _interview(args, home, audit)
         if args.cmd == "report":
             return _report(args, home, audit)
+        if args.cmd == "enroll" and args.enroll_cmd == "scope":
+            return _enroll_scope(args, home, audit, ks)
         if args.cmd == "monitor" and args.monitor_cmd in ("findings", "digest"):
             return _monitor_read(args, home)
         if args.cmd == "discover" and args.discover_cmd == "drift":
