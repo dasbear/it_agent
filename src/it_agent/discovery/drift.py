@@ -401,22 +401,22 @@ def compare_sightings(
         (s for s in vanished_candidates if s.ip not in moved_old), key=_sort_key
     )
     for ip in sorted(set(old_by_ip) & set(new_by_ip), key=ipaddress.ip_address):
-        old_here = set(old_by_ip[ip].ports) & compared_set
-        new_here = set(new_by_ip[ip].ports) & compared_set
-        opened = tuple(sorted(new_here - old_here))
-        closed = tuple(sorted(old_here - new_here))
-        if opened or closed:
-            drift.port_changes.append(PortChange(ip, opened, closed))
         old_mac, new_mac = old_by_ip[ip].mac, new_by_ip[ip].mac
-        # A MAC change explained by a move (this address's old MAC moved
-        # away, or the new MAC moved here from elsewhere) is the move, not
-        # a separate MAC change.
+        if not (old_mac and new_mac and old_mac != new_mac):
+            old_here = set(old_by_ip[ip].ports) & compared_set
+            new_here = set(new_by_ip[ip].ports) & compared_set
+            opened = tuple(sorted(new_here - old_here))
+            closed = tuple(sorted(old_here - new_here))
+            if opened or closed:
+                drift.port_changes.append(PortChange(ip, opened, closed))
+        # A MAC change is suppressed only when both the old and new MACs
+        # are accounted for by moves (the swap case). If only one side
+        # moved, the other device is new or vanished and must be reported.
         if (
             old_mac
             and new_mac
             and old_mac != new_mac
-            and old_mac not in moved_macs_set
-            and new_mac not in moved_macs_set
+            and not (old_mac in moved_macs_set and new_mac in moved_macs_set)
         ):
             drift.mac_changes.append(MacChange(ip, old_mac, new_mac))
     drift.mac_changes.sort(key=lambda c: ipaddress.ip_address(c.ip))
@@ -424,12 +424,20 @@ def compare_sightings(
     return drift
 
 
-def _seen_before(inv: Inventory, target: str, ip: str, before_id: int) -> bool:
-    """Was ``ip`` sighted in any sweep of ``target`` before ``before_id``?"""
+def _seen_before(
+    inv: Inventory, target: str, ip: str, before_id: int, mac: str | None = None
+) -> bool:
+    """Was a compatible device at ``ip`` sighted in any sweep of ``target`` before ``before_id``?
+
+    A prior sighting of ``ip`` is compatible when the MACs match or when
+    either sighting has no MAC. Different known MACs on both sides mean
+    a different device, not a returning flap.
+    """
     for r in inv.sweeps():
         if r.target == target and r.id < before_id:
-            if any(s.ip == ip for s in inv.sightings(r.id)):
-                return True
+            for s in inv.sightings(r.id):
+                if s.ip == ip and (not mac or not s.mac or s.mac == mac):
+                    return True
     return False
 
 
@@ -483,9 +491,10 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
         raise ValueError(
             f"sweeps {old_id} and {new_id} cover different ranges: {old.target} vs {new.target}"
         )
+    new_sightings = inv.sightings(new_id)
     drift = compare_sightings(
         inv.sightings(old_id),
-        inv.sightings(new_id),
+        new_sightings,
         old_id,
         new_id,
         old.ts,
@@ -504,6 +513,10 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
     # count reaches VANISHED_AFTER_MISSES. A device confirmed vanished
     # keeps appearing in drift while it stays missing — the change was
     # confirmed, and reconcile's not-seen is the persistent record.
+    new_by_mac: dict[str, list[str]] = {}
+    for s in new_sightings:
+        if s.mac:
+            new_by_mac.setdefault(s.mac, []).append(s.ip)
     history = _absent_history(inv, new.target, new_id)
     drift.vanished = []
     drift.possibly_vanished = []
@@ -511,6 +524,12 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
         if ip in {s.ip for s in drift.new_devices} or ip in set(drift.not_probed):
             continue
         if any(m.old_ip == ip for m in drift.moved):
+            continue
+        if (
+            sighting.mac
+            and len(new_by_mac.get(sighting.mac, ())) == 1
+            and new_by_mac[sighting.mac][0] != ip
+        ):
             continue
         if misses >= VANISHED_AFTER_MISSES:
             drift.vanished.append(sighting)
@@ -520,7 +539,7 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
     # sweep of the same range is back after missing one, not new.
     still_new: list[Sighting] = []
     for s in drift.new_devices:
-        if _seen_before(inv, new.target, s.ip, old_id):
+        if _seen_before(inv, new.target, s.ip, old_id, s.mac):
             drift.returned.append(s)
         else:
             still_new.append(s)

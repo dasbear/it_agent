@@ -483,3 +483,182 @@ def test_newly_opened_risky_port_rates_higher():
         rules = {x.rule: x for x in d.findings()}
         assert rules["drift.port-opened"].severity.value == expected
         assert str(ports[0]) in rules["drift.port-opened"].title
+
+
+# --- F1-F4 regression fixes --------------------------------------------------
+def test_moved_device_is_not_reported_vanished_in_subsequent_sweeps(tmp_path):
+    with Inventory(tmp_path / "inv.db") as inv:
+        record(
+            inv,
+            sight("192.168.1.2", (22,), mac="aa:aa:aa:aa:aa:01"),
+            sight("192.168.1.4", (22,), mac="cc:cc:cc:cc:cc:03"),
+        )
+        b = record(inv, sight("192.168.1.3", (22,), mac="aa:aa:aa:aa:aa:01"))
+        c = record(inv, sight("192.168.1.3", (22,), mac="aa:aa:aa:aa:aa:01"))
+        d = drift_between(inv, b, c)
+        # .2 moved to .3 in sweep 2 and is still online there in sweep 3;
+        # .4 truly vanished and must still be reported vanished.
+        assert [s.ip for s in d.vanished] == ["192.168.1.4"]
+        assert d.possibly_vanished == []
+
+
+def test_moved_device_suppression_requires_unambiguous_mac(tmp_path):
+    # Ambiguous MAC at multiple IPs in the new sweep: no suppression.
+    with Inventory(tmp_path / "ambig.db") as inv:
+        record(inv, sight("192.168.1.2", mac="aa:aa:aa:aa:aa:01"))
+        b = record(
+            inv,
+            sight("192.168.1.3", mac="aa:aa:aa:aa:aa:01"),
+            sight("192.168.1.4", mac="aa:aa:aa:aa:aa:01"),
+        )
+        c = record(
+            inv,
+            sight("192.168.1.3", mac="aa:aa:aa:aa:aa:01"),
+            sight("192.168.1.4", mac="aa:aa:aa:aa:aa:01"),
+        )
+        d = drift_between(inv, b, c)
+        assert [s.ip for s in d.vanished] == ["192.168.1.2"]
+
+    # Missing MAC on the absent sighting: no suppression.
+    with Inventory(tmp_path / "missing.db") as inv:
+        record(inv, sight("192.168.1.2", mac=None))
+        b = record(inv, sight("192.168.1.3", mac="aa:aa:aa:aa:aa:01"))
+        c = record(inv, sight("192.168.1.3", mac="aa:aa:aa:aa:aa:01"))
+        d = drift_between(inv, b, c)
+        assert [s.ip for s in d.vanished] == ["192.168.1.2"]
+
+
+def test_two_devices_swapping_ips_have_no_port_changes():
+    old = [
+        sight("192.168.1.2", (22,), mac="aa:aa:aa:aa:aa:01"),
+        sight("192.168.1.3", (80,), mac="bb:bb:bb:bb:bb:02"),
+    ]
+    new = [
+        sight("192.168.1.2", (80,), mac="bb:bb:bb:bb:bb:02"),
+        sight("192.168.1.3", (22,), mac="aa:aa:aa:aa:aa:01"),
+    ]
+    d = compare_sightings(
+        old, new, 1, 2, OLD_TS, NEW_TS, NET, old_ports=(22, 80), new_ports=(22, 80)
+    )
+    assert len(d.moved) == 2
+    assert d.port_changes == []
+    assert d.mac_changes == []
+    assert d.new_devices == [] and d.vanished == []
+
+
+def test_mac_change_at_same_ip_skips_port_diff():
+    old = [sight("192.168.1.1", (22,), mac="aa:aa:aa:aa:aa:01")]
+    new = [sight("192.168.1.1", (80, 443), mac="bb:bb:bb:bb:bb:02")]
+    d = compare_sightings(
+        old, new, 1, 2, OLD_TS, NEW_TS, NET, old_ports=(22, 80, 443), new_ports=(22, 80, 443)
+    )
+    assert d.port_changes == []
+    assert [(c.ip, c.old_mac, c.new_mac) for c in d.mac_changes] == [
+        ("192.168.1.1", "aa:aa:aa:aa:aa:01", "bb:bb:bb:bb:bb:02")
+    ]
+
+
+def test_same_mac_and_missing_mac_still_report_port_changes():
+    # Same MAC with genuinely opened port still reports PortChange.
+    d_same = compare_sightings(
+        [sight("192.168.1.1", (22,), mac="aa:aa:aa:aa:aa:01")],
+        [sight("192.168.1.1", (22, 443), mac="aa:aa:aa:aa:aa:01")],
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+        old_ports=(22, 443),
+        new_ports=(22, 443),
+    )
+    assert [(c.ip, c.opened, c.closed) for c in d_same.port_changes] == [
+        ("192.168.1.1", (443,), ())
+    ]
+
+    # Missing MAC on one side keeps existing port-diff behaviour.
+    d_missing = compare_sightings(
+        [sight("192.168.1.1", (22,), mac=None)],
+        [sight("192.168.1.1", (22, 443), mac="bb:bb:bb:bb:bb:02")],
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+        old_ports=(22, 443),
+        new_ports=(22, 443),
+    )
+    assert [(c.ip, c.opened, c.closed) for c in d_missing.port_changes] == [
+        ("192.168.1.1", (443,), ())
+    ]
+
+
+def test_partial_move_through_new_device_reports_mac_change():
+    old = [sight("192.168.1.2", (22,), mac="aa:aa:aa:aa:aa:01")]
+    new = [
+        sight("192.168.1.2", (22,), mac="bb:bb:bb:bb:bb:02"),
+        sight("192.168.1.3", (22,), mac="aa:aa:aa:aa:aa:01"),
+    ]
+    d = compare_sightings(old, new, 1, 2, OLD_TS, NEW_TS, NET)
+    assert [(m.mac, m.old_ip, m.new_ip) for m in d.moved] == [
+        ("aa:aa:aa:aa:aa:01", "192.168.1.2", "192.168.1.3")
+    ]
+    assert [(c.ip, c.old_mac, c.new_mac) for c in d.mac_changes] == [
+        ("192.168.1.2", "aa:aa:aa:aa:aa:01", "bb:bb:bb:bb:bb:02")
+    ]
+
+
+def test_partial_move_through_vanished_device_reports_mac_change():
+    old = [
+        sight("192.168.1.2", (22,), mac="bb:bb:bb:bb:bb:02"),
+        sight("192.168.1.3", (22,), mac="aa:aa:aa:aa:aa:01"),
+    ]
+    new = [sight("192.168.1.2", (22,), mac="aa:aa:aa:aa:aa:01")]
+    d = compare_sightings(old, new, 1, 2, OLD_TS, NEW_TS, NET)
+    assert [(m.mac, m.old_ip, m.new_ip) for m in d.moved] == [
+        ("aa:aa:aa:aa:aa:01", "192.168.1.3", "192.168.1.2")
+    ]
+    assert [(c.ip, c.old_mac, c.new_mac) for c in d.mac_changes] == [
+        ("192.168.1.2", "bb:bb:bb:bb:bb:02", "aa:aa:aa:aa:aa:01")
+    ]
+
+
+def test_different_mac_at_previously_seen_ip_stays_new_not_returned(tmp_path):
+    with Inventory(tmp_path / "inv.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac="aa:aa:aa:aa:aa:01"))
+        b = record(inv, sight("192.168.1.1"))
+        c = record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac="de:ad:be:ef:00:99"))
+        d = drift_between(inv, b, c)
+        assert [s.ip for s in d.new_devices] == ["192.168.1.2"]
+        assert d.returned == []
+        rules = {x.rule for x in d.findings()}
+        assert "drift.new-device" in rules
+        assert "drift.device-returned" not in rules
+
+
+def test_same_mac_and_missing_mac_at_previously_seen_ip_are_returned(tmp_path):
+    # Same MAC on both sides -> returned.
+    with Inventory(tmp_path / "same.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac="aa:aa:aa:aa:aa:01"))
+        b = record(inv, sight("192.168.1.1"))
+        c = record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac="aa:aa:aa:aa:aa:01"))
+        d = drift_between(inv, b, c)
+        assert [s.ip for s in d.returned] == ["192.168.1.2"]
+        assert d.new_devices == []
+
+    # Missing MAC on new side -> returned.
+    with Inventory(tmp_path / "missing_new.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac="aa:aa:aa:aa:aa:01"))
+        b = record(inv, sight("192.168.1.1"))
+        c = record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac=None))
+        d = drift_between(inv, b, c)
+        assert [s.ip for s in d.returned] == ["192.168.1.2"]
+        assert d.new_devices == []
+
+    # Missing MAC on prior side -> returned.
+    with Inventory(tmp_path / "missing_old.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac=None))
+        b = record(inv, sight("192.168.1.1"))
+        c = record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac="aa:aa:aa:aa:aa:01"))
+        d = drift_between(inv, b, c)
+        assert [s.ip for s in d.returned] == ["192.168.1.2"]
+        assert d.new_devices == []
