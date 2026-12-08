@@ -5,7 +5,7 @@ access, no new probes, and nothing here edits the profile. A drift finding
 says the profile and the network disagree; the operator decides which one is
 wrong and fixes the profile by hand (or via the interview).
 
-False drift is guarded against in four places, because a sweep only knows
+False drift is guarded against in several places, because a sweep only knows
 what it probed:
 
 * Ports are compared only in the intersection of the two sweeps' probed
@@ -14,6 +14,8 @@ what it probed:
 * An address skipped in one sweep (off-limits, or out of scope) is dropped
   from the new/vanished comparison and listed as not probed instead: drift
   cannot tell "gone" from "not looked at".
+* Skipped (not-probed) addresses are excluded from move matching so an
+  unprobed IP cannot form a phantom move or hide a new or vanished device.
 * ``drift_between`` refuses sweeps of different ranges, and refuses an
   earlier sweep id that is not earlier than the later one.
 * A device counts as vanished only after missing ``VANISHED_AFTER_MISSES``
@@ -24,8 +26,15 @@ what it probed:
   comparison still confirms a device that vanished two sweeps ago; a
   confirmed-vanished device keeps appearing in drift while it stays
   missing (reconcile's not-seen is the persistent record).
+* A sweep that skipped an address neither counts as a miss nor breaks an
+  existing miss streak.
+* A device that moved to a new IP (matched unambiguously by MAC in the
+  latest sweep) is not reported vanished at its old IP by later comparisons.
 * The same flap applies in reverse: a device seen before the earlier sweep,
   missing from it, and back in the latest one is "returned", not new.
+  Reclassifying a new sighting as "returned" requires a compatible MAC
+  (matching, or missing on either side), so a different device reusing an
+  old IP stays new.
   Two devices swapping addresses are matched by MAC and reported as moved.
   A host that changes both IP and MAC cannot be recognised as the same
   device, and is honestly reported as one vanished plus one new device —
@@ -35,7 +44,7 @@ what it probed:
 from __future__ import annotations
 
 import ipaddress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from it_agent.discovery.inventory import Inventory
 from it_agent.discovery.reconcile import RISKY
@@ -103,6 +112,7 @@ class Drift:
             or self.port_changes
             or self.mac_changes
             or self.moved
+            or self.not_probed
         )
 
     def conflicts(self, profile: Profile) -> list[str]:
@@ -152,8 +162,7 @@ class Drift:
                     Kind.RISK,
                     Severity.LOW,
                     f"{len(ips)} device(s) vanished since the last sweep",
-                    f"{when} They were seen before and have now missed "
-                    f"{VANISHED_AFTER_MISSES} consecutive sweeps.",
+                    f"{when} They were seen before and are no longer answering on the network.",
                     "Check each one and retire it from the profile if it is gone for good.",
                     tuple(ips),
                 )
@@ -378,12 +387,12 @@ def compare_sightings(
     # new/vanished pair.
     old_by_mac: dict[str, list[str]] = {}
     for s in old:
-        if s.mac:
-            old_by_mac.setdefault(s.mac, []).append(s.ip)
+        if s.mac and s.ip not in new_skipped:
+            old_by_mac.setdefault(s.mac.lower(), []).append(s.ip)
     new_by_mac: dict[str, list[str]] = {}
     for s in new:
-        if s.mac:
-            new_by_mac.setdefault(s.mac, []).append(s.ip)
+        if s.mac and s.ip not in old_skipped:
+            new_by_mac.setdefault(s.mac.lower(), []).append(s.ip)
     moved_macs = {
         mac
         for mac in old_by_mac.keys() & new_by_mac.keys()
@@ -402,7 +411,9 @@ def compare_sightings(
     )
     for ip in sorted(set(old_by_ip) & set(new_by_ip), key=ipaddress.ip_address):
         old_mac, new_mac = old_by_ip[ip].mac, new_by_ip[ip].mac
-        if not (old_mac and new_mac and old_mac != new_mac):
+        old_mac_norm = old_mac.lower() if old_mac else None
+        new_mac_norm = new_mac.lower() if new_mac else None
+        if not (old_mac_norm and new_mac_norm and old_mac_norm != new_mac_norm):
             old_here = set(old_by_ip[ip].ports) & compared_set
             new_here = set(new_by_ip[ip].ports) & compared_set
             opened = tuple(sorted(new_here - old_here))
@@ -415,8 +426,8 @@ def compare_sightings(
         if (
             old_mac
             and new_mac
-            and old_mac != new_mac
-            and not (old_mac in moved_macs_set and new_mac in moved_macs_set)
+            and old_mac_norm != new_mac_norm
+            and not (old_mac_norm in moved_macs_set and new_mac_norm in moved_macs_set)
         ):
             drift.mac_changes.append(MacChange(ip, old_mac, new_mac))
     drift.mac_changes.sort(key=lambda c: ipaddress.ip_address(c.ip))
@@ -433,10 +444,11 @@ def _seen_before(
     either sighting has no MAC. Different known MACs on both sides mean
     a different device, not a returning flap.
     """
+    mac_norm = mac.lower() if mac else None
     for r in inv.sweeps():
         if r.target == target and r.id < before_id:
             for s in inv.sightings(r.id):
-                if s.ip == ip and (not mac or not s.mac or s.mac == mac):
+                if s.ip == ip and (not mac_norm or not s.mac or s.mac.lower() == mac_norm):
                     return True
     return False
 
@@ -445,10 +457,10 @@ def _absent_history(inv: Inventory, target: str, new_id: int) -> dict[str, tuple
     """Devices seen in an earlier sweep of ``target`` but absent from the new one.
 
     Returns ip -> (last-seen sighting, consecutive misses). A miss only
-    counts for a sweep that actually probed the address: a sweep that
-    skipped it (off-limits or out of scope) says nothing, so the walk
-    stops there. An address skipped in the new sweep itself scores zero
-    misses and is not returned.
+    counts for a sweep that actually probed the address: an earlier sweep
+    that skipped it (off-limits or out of scope) is ignored without
+    counting a miss or breaking the streak. An address skipped in the new
+    sweep itself scores zero misses and is not returned.
     """
     sweeps = [r for r in inv.sweeps() if r.target == target and r.id <= new_id]
     last_seen: dict[str, Sighting] = {}
@@ -462,12 +474,14 @@ def _absent_history(inv: Inventory, target: str, new_id: int) -> dict[str, tuple
             last_seen[s.ip] = s
     out: dict[str, tuple[Sighting, int]] = {}
     for ip, sighting in last_seen.items():
-        if ip in sighted[new_id]:
+        if ip in sighted[new_id] or ip in skipped[new_id]:
             continue
         misses = 0
         for r in reversed(sweeps):
-            if ip in sighted[r.id] or ip in skipped[r.id]:
+            if ip in sighted[r.id]:
                 break
+            if ip in skipped[r.id]:
+                continue
             misses += 1
         if misses:
             out[ip] = (sighting, misses)
@@ -516,7 +530,7 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
     new_by_mac: dict[str, list[str]] = {}
     for s in new_sightings:
         if s.mac:
-            new_by_mac.setdefault(s.mac, []).append(s.ip)
+            new_by_mac.setdefault(s.mac.lower(), []).append(s.ip)
     history = _absent_history(inv, new.target, new_id)
     drift.vanished = []
     drift.possibly_vanished = []
@@ -525,12 +539,10 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
             continue
         if any(m.old_ip == ip for m in drift.moved):
             continue
-        if (
-            sighting.mac
-            and len(new_by_mac.get(sighting.mac, ())) == 1
-            and new_by_mac[sighting.mac][0] != ip
-        ):
-            continue
+        if sighting.mac:
+            mac_norm = sighting.mac.lower()
+            if len(new_by_mac.get(mac_norm, ())) == 1 and new_by_mac[mac_norm][0] != ip:
+                continue
         if misses >= VANISHED_AFTER_MISSES:
             drift.vanished.append(sighting)
         else:
@@ -591,9 +603,25 @@ def drift_findings_for_report(
     for finding in drift.findings(profile):
         if finding.rule == "drift.profile-conflict":
             continue
-        if finding.rule == "drift.new-device" and set(finding.subjects) <= unrecognised:
-            continue
-        if finding.rule == "drift.vanished-device" and set(finding.subjects) <= not_seen:
-            continue
+        if finding.rule == "drift.new-device":
+            remaining = tuple(ip for ip in finding.subjects if ip not in unrecognised)
+            if not remaining:
+                continue
+            if len(remaining) != len(finding.subjects):
+                finding = replace(
+                    finding,
+                    title=f"{len(remaining)} new device(s) appeared since the last sweep",
+                    subjects=remaining,
+                )
+        elif finding.rule == "drift.vanished-device":
+            remaining = tuple(ip for ip in finding.subjects if ip not in not_seen)
+            if not remaining:
+                continue
+            if len(remaining) != len(finding.subjects):
+                finding = replace(
+                    finding,
+                    title=f"{len(remaining)} device(s) vanished since the last sweep",
+                    subjects=remaining,
+                )
         out.append(finding)
     return out
