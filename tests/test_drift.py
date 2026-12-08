@@ -662,4 +662,3 @@ def test_same_mac_and_missing_mac_at_previously_seen_ip_are_returned(tmp_path):
         d = drift_between(inv, b, c)
         assert [s.ip for s in d.returned] == ["192.168.1.2"]
         assert d.new_devices == []
-
