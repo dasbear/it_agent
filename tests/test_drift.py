@@ -662,3 +662,269 @@ def test_same_mac_and_missing_mac_at_previously_seen_ip_are_returned(tmp_path):
         d = drift_between(inv, b, c)
         assert [s.ip for s in d.returned] == ["192.168.1.2"]
         assert d.new_devices == []
+
+
+# --- F6, F10-F14 batch-2 regression fixes -----------------------------------
+def test_move_detection_excludes_skipped_addresses():
+    # Direction 1: .2 skipped in new sweep must not form a move with .3.
+    old = [sight("192.168.1.2", (22,), mac="aa:aa:aa:aa:aa:01")]
+    new = [sight("192.168.1.3", (22,), mac="aa:aa:aa:aa:aa:01")]
+    d1 = compare_sightings(
+        old,
+        new,
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+        new_skipped=frozenset({"192.168.1.2"}),
+    )
+    assert d1.moved == []
+    assert d1.not_probed == ["192.168.1.2"]
+    assert [s.ip for s in d1.new_devices] == ["192.168.1.3"]
+    assert d1.vanished == []
+
+    # Direction 2: .3 skipped in old sweep must not form a move with .2.
+    d2 = compare_sightings(
+        old,
+        new,
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+        old_skipped=frozenset({"192.168.1.3"}),
+    )
+    assert d2.moved == []
+    assert d2.not_probed == ["192.168.1.3"]
+    assert [s.ip for s in d2.vanished] == ["192.168.1.2"]
+    assert d2.new_devices == []
+
+
+def test_skipped_sweep_does_not_reset_miss_streak(tmp_path):
+    from it_agent.discovery.sweep import SweepResult
+
+    with Inventory(tmp_path / "inv.db") as inv:
+        s1 = record(inv, sight("192.168.1.1"), sight("192.168.1.2"))
+        record(inv, sight("192.168.1.1"))  # miss 1
+        record(inv, sight("192.168.1.1"))  # miss 2 (confirmed vanished)
+        inv.record(
+            SweepResult(
+                target=NET,
+                ports=(22,),
+                probed=5,
+                sightings=[sight("192.168.1.1")],
+                skipped_off_limits_ips=("192.168.1.2",),
+            ),
+            "t",
+        )
+        s5 = record(inv, sight("192.168.1.1"))  # miss 3
+        d = latest_drift(inv)
+        assert d is not None
+        assert [s.ip for s in d.vanished] == ["192.168.1.2"]
+        assert d.possibly_vanished == []
+
+        d_span = drift_between(inv, s1, s5)
+        assert [s.ip for s in d_span.vanished] == ["192.168.1.2"]
+        assert d_span.possibly_vanished == []
+
+
+def test_sighting_mid_streak_resets_miss_count(tmp_path):
+    with Inventory(tmp_path / "inv.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2"))
+        record(inv, sight("192.168.1.1"))  # miss 1
+        record(inv, sight("192.168.1.1"))  # miss 2
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2"))  # seen alive again
+        record(inv, sight("192.168.1.1"))  # fresh single miss
+        d = latest_drift(inv)
+        assert d is not None
+        assert d.vanished == []
+        assert [s.ip for s in d.possibly_vanished] == ["192.168.1.2"]
+
+
+def test_skipped_in_latest_sweep_has_zero_misses_despite_prior_misses(tmp_path):
+    from it_agent.discovery.sweep import SweepResult
+
+    with Inventory(tmp_path / "inv.db") as inv:
+        s1 = record(inv, sight("192.168.1.1"), sight("192.168.1.2"))
+        record(inv, sight("192.168.1.1"))  # miss 1
+        s3 = inv.record(
+            SweepResult(
+                target=NET,
+                ports=(22,),
+                probed=5,
+                sightings=[sight("192.168.1.1")],
+                skipped_off_limits_ips=("192.168.1.2",),
+            ),
+            "t",
+        )
+        d = latest_drift(inv)
+        assert d is not None
+        assert d.vanished == []
+        assert d.possibly_vanished == []
+
+        d_span = drift_between(inv, s1, s3)
+        assert d_span.vanished == []
+        assert d_span.possibly_vanished == []
+        assert d_span.not_probed == ["192.168.1.2"]
+
+
+def test_report_dedupe_filters_subjects_per_ip(tmp_path):
+    # Mixed covered/uncovered new-device finding: .4 is unrecognised in reconcile,
+    # while .3 is listed in profile.
+    p = profile_with(
+        systems={
+            "hosts": [
+                {"id": "gw", "address": f("192.168.1.1")},
+                {"id": "cam", "address": f("192.168.1.3")},
+            ]
+        }
+    )
+    with Inventory(tmp_path / "mixed_new.db") as inv:
+        record(inv, sight("192.168.1.1"))
+        record(inv, sight("192.168.1.1"), sight("192.168.1.3"), sight("192.168.1.4"))
+        latest = inv.latest()
+        rec_findings = reconcile(p, inv.sightings(latest.id), latest.target, latest.ts).findings()
+        d = latest_drift(inv)
+        assert d is not None
+        raw_new = next(x for x in d.findings(p) if x.rule == "drift.new-device")
+        report_findings = drift_findings_for_report(d, p, rec_findings)
+        filtered = [x for x in report_findings if x.rule == "drift.new-device"]
+        assert len(filtered) == 1
+        assert filtered[0].subjects == ("192.168.1.3",)
+        assert filtered[0].title == "1 new device(s) appeared since the last sweep"
+        assert filtered[0].severity == raw_new.severity
+        assert filtered[0].why == raw_new.why
+
+    # Fully covered new-device finding is dropped completely.
+    p_gw = profile_with(systems={"hosts": [{"id": "gw", "address": f("192.168.1.1")}]})
+    with Inventory(tmp_path / "full_new.db") as inv:
+        record(inv, sight("192.168.1.1"))
+        record(inv, sight("192.168.1.1"), sight("192.168.1.4"))
+        latest = inv.latest()
+        rec_findings = reconcile(
+            p_gw, inv.sightings(latest.id), latest.target, latest.ts
+        ).findings()
+        d = latest_drift(inv)
+        assert d is not None
+        report_findings = drift_findings_for_report(d, p_gw, rec_findings)
+        assert "drift.new-device" not in {x.rule for x in report_findings}
+
+    # Mixed covered/uncovered vanished-device finding: .2 is covered by
+    # discovery.not-seen while unprofiled .3 remains.
+    p_van = profile_with(
+        systems={
+            "hosts": [
+                {"id": "gw", "address": f("192.168.1.1")},
+                {"id": "gone", "address": f("192.168.1.2")},
+            ]
+        }
+    )
+    with Inventory(tmp_path / "mixed_van.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2"), sight("192.168.1.3"))
+        record(inv, sight("192.168.1.1"))
+        record(inv, sight("192.168.1.1"))
+        latest = inv.latest()
+        rec_findings = reconcile(
+            p_van, inv.sightings(latest.id), latest.target, latest.ts
+        ).findings()
+        d = latest_drift(inv)
+        assert d is not None
+        report_findings = drift_findings_for_report(d, p_van, rec_findings)
+        filtered = [x for x in report_findings if x.rule == "drift.vanished-device"]
+        assert len(filtered) == 1
+        assert filtered[0].subjects == ("192.168.1.3",)
+        assert filtered[0].title == "1 device(s) vanished since the last sweep"
+
+
+def test_not_probed_only_drift_is_not_empty():
+    old = [sight("192.168.1.1"), sight("192.168.1.2")]
+    new = [sight("192.168.1.1")]
+    d = compare_sightings(
+        old,
+        new,
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+        new_skipped=frozenset({"192.168.1.2"}),
+    )
+    assert d.not_probed == ["192.168.1.2"]
+    assert not d.is_empty()
+    assert [x.rule for x in d.findings()] == ["drift.not-probed"]
+
+
+def test_mac_comparisons_are_case_insensitive(tmp_path):
+    # Same MAC in different case at same IP -> no mac_changes.
+    d_same = compare_sightings(
+        [sight("192.168.1.2", (22,), mac="aa:bb:cc:dd:ee:01")],
+        [sight("192.168.1.2", (22,), mac="AA:BB:CC:DD:EE:01")],
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+        old_ports=(22,),
+        new_ports=(22,),
+    )
+    assert d_same.mac_changes == []
+    assert d_same.is_empty()
+
+    # Same MAC in different case with an opened port still reports PortChange.
+    d_port = compare_sightings(
+        [sight("192.168.1.2", (22,), mac="aa:bb:cc:dd:ee:01")],
+        [sight("192.168.1.2", (22, 443), mac="AA:BB:CC:DD:EE:01")],
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+        old_ports=(22, 443),
+        new_ports=(22, 443),
+    )
+    assert d_port.mac_changes == []
+    assert [(c.ip, c.opened) for c in d_port.port_changes] == [("192.168.1.2", (443,))]
+
+    # Move with case-changed MAC -> detected as moved, not new+vanished.
+    d_move = compare_sightings(
+        [sight("192.168.1.2", mac="aa:bb:cc:dd:ee:01")],
+        [sight("192.168.1.3", mac="AA:BB:CC:DD:EE:01")],
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+    )
+    assert len(d_move.moved) == 1
+    assert (d_move.moved[0].old_ip, d_move.moved[0].new_ip) == ("192.168.1.2", "192.168.1.3")
+    assert d_move.new_devices == [] and d_move.vanished == []
+
+    # F1 move suppression in drift_between across case differences.
+    with Inventory(tmp_path / "f1_case.db") as inv:
+        record(inv, sight("192.168.1.2", mac="aa:bb:cc:dd:ee:01"))
+        b = record(inv, sight("192.168.1.3", mac="AA:BB:CC:DD:EE:01"))
+        c = record(inv, sight("192.168.1.3", mac="AA:BB:CC:DD:EE:01"))
+        d = drift_between(inv, b, c)
+        assert d.vanished == [] and d.possibly_vanished == []
+
+    # F4 returned check in drift_between across case differences.
+    with Inventory(tmp_path / "f4_case.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac="aa:bb:cc:dd:ee:01"))
+        b = record(inv, sight("192.168.1.1"))
+        c = record(inv, sight("192.168.1.1"), sight("192.168.1.2", mac="AA:BB:CC:DD:EE:01"))
+        d = drift_between(inv, b, c)
+        assert [s.ip for s in d.returned] == ["192.168.1.2"]
+        assert d.new_devices == []
+
+
+def test_vanished_finding_why_does_not_hardcode_miss_count():
+    d = compare_sightings([sight("192.168.1.2")], [], 1, 2, OLD_TS, NEW_TS, NET)
+    vanished = next(x for x in d.findings() if x.rule == "drift.vanished-device")
+    assert vanished.title == "1 device(s) vanished since the last sweep"
+    when = f"Between sweeps 1 ({OLD_TS}) and 2 ({NEW_TS}). "
+    assert vanished.why.startswith(when)
+    explanation = vanished.why[len(when) :]
+    assert not any(ch.isdigit() for ch in explanation)
+    assert "consecutive" not in explanation.lower()
+    assert "missed" not in explanation.lower()
