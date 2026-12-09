@@ -928,3 +928,195 @@ def test_vanished_finding_why_does_not_hardcode_miss_count():
     assert not any(ch.isdigit() for ch in explanation)
     assert "consecutive" not in explanation.lower()
     assert "missed" not in explanation.lower()
+
+
+# --- F9: unprofiled vanished devices reported once --------------------------
+def test_unprofiled_vanished_device_reported_once_at_crossing(tmp_path):
+    p = profile_with(systems={"hosts": [{"id": "gw", "address": f("192.168.1.1")}]})
+    with Inventory(tmp_path / "guest.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.50"))
+        s2 = record(inv, sight("192.168.1.1"))
+        d12 = latest_drift(inv)
+        assert d12 is not None
+        assert d12.vanished == []
+        assert [s.ip for s in d12.possibly_vanished] == ["192.168.1.50"]
+        assert d12.vanished_misses == {"192.168.1.50": 1}
+
+        s3 = record(inv, sight("192.168.1.1"))
+        d23 = drift_between(inv, s2, s3)
+        assert [s.ip for s in d23.vanished] == ["192.168.1.50"]
+        assert d23.vanished_misses == {"192.168.1.50": 2}
+        rec3 = reconcile(p, inv.sightings(s3), NET, inv.latest().ts).findings()
+        rep23 = [
+            x for x in drift_findings_for_report(d23, p, rec3) if x.rule == "drift.vanished-device"
+        ]
+        assert len(rep23) == 1
+        assert rep23[0].subjects == ("192.168.1.50",)
+        assert rep23[0].title == "1 device(s) vanished since the last sweep"
+
+        s4 = record(inv, sight("192.168.1.1"))
+        d34 = drift_between(inv, s3, s4)
+        assert [s.ip for s in d34.vanished] == ["192.168.1.50"]
+        assert d34.vanished_misses == {"192.168.1.50": 3}
+        assert any(x.rule == "drift.vanished-device" for x in d34.findings(p))
+        rec4 = reconcile(p, inv.sightings(s4), NET, inv.latest().ts).findings()
+        rep34 = drift_findings_for_report(d34, p, rec4)
+        assert "drift.vanished-device" not in {x.rule for x in rep34}
+
+    # Mixed-age unprofiled devices: .50 is at miss 3 while .51 crosses at miss 2.
+    with Inventory(tmp_path / "mixed_age.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.50"))
+        record(inv, sight("192.168.1.1"), sight("192.168.1.51"))
+        record(inv, sight("192.168.1.1"))
+        s4 = record(inv, sight("192.168.1.1"))
+        d = latest_drift(inv)
+        assert d is not None
+        assert [s.ip for s in d.vanished] == ["192.168.1.50", "192.168.1.51"]
+        assert d.vanished_misses == {"192.168.1.50": 3, "192.168.1.51": 2}
+        rec = reconcile(p, inv.sightings(s4), NET, inv.latest().ts).findings()
+        rep = [x for x in drift_findings_for_report(d, p, rec) if x.rule == "drift.vanished-device"]
+        assert len(rep) == 1
+        assert rep[0].subjects == ("192.168.1.51",)
+        assert rep[0].title == "1 device(s) vanished since the last sweep"
+
+
+def test_unprofiled_vanished_crossing_delayed_by_skip(tmp_path):
+    from it_agent.discovery.sweep import SweepResult
+
+    p = profile_with(systems={"hosts": [{"id": "gw", "address": f("192.168.1.1")}]})
+    with Inventory(tmp_path / "inv.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.50"))
+        record(inv, sight("192.168.1.1"))  # miss 1
+        inv.record(
+            SweepResult(
+                target=NET,
+                ports=(22,),
+                probed=5,
+                sightings=[sight("192.168.1.1")],
+                skipped_off_limits_ips=("192.168.1.50",),
+            ),
+            "t",
+        )
+        s4 = record(inv, sight("192.168.1.1"))  # miss 2 (crossing delayed by skip)
+        d34 = latest_drift(inv)
+        assert d34 is not None
+        assert [s.ip for s in d34.vanished] == ["192.168.1.50"]
+        assert d34.vanished_misses["192.168.1.50"] == 2
+        rec4 = reconcile(p, inv.sightings(s4), NET, inv.latest().ts).findings()
+        rep34 = [
+            x for x in drift_findings_for_report(d34, p, rec4) if x.rule == "drift.vanished-device"
+        ]
+        assert len(rep34) == 1
+        assert rep34[0].subjects == ("192.168.1.50",)
+
+        s5 = record(inv, sight("192.168.1.1"))  # miss 3
+        d45 = latest_drift(inv)
+        assert d45 is not None
+        assert [s.ip for s in d45.vanished] == ["192.168.1.50"]
+        assert d45.vanished_misses["192.168.1.50"] == 3
+        rec5 = reconcile(p, inv.sightings(s5), NET, inv.latest().ts).findings()
+        rep45 = drift_findings_for_report(d45, p, rec5)
+        assert "drift.vanished-device" not in {x.rule for x in rep45}
+
+
+def test_profiled_vanished_device_still_deduped_by_reconcile_not_seen(tmp_path):
+    p = profile_with(
+        systems={
+            "hosts": [
+                {"id": "gw", "address": f("192.168.1.1")},
+                {"id": "gone", "address": f("192.168.1.2")},
+            ]
+        }
+    )
+    with Inventory(tmp_path / "inv.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.2"))
+        record(inv, sight("192.168.1.1"))  # miss 1
+        s3 = record(inv, sight("192.168.1.1"))  # miss 2 (crossing)
+        d23 = latest_drift(inv)
+        assert d23 is not None
+        assert [s.ip for s in d23.vanished] == ["192.168.1.2"]
+        rec3 = reconcile(p, inv.sightings(s3), NET, inv.latest().ts).findings()
+        assert any(f.rule == "discovery.not-seen" for f in rec3)
+        assert "drift.vanished-device" not in {
+            x.rule for x in drift_findings_for_report(d23, p, rec3)
+        }
+
+        s4 = record(inv, sight("192.168.1.1"))  # miss 3
+        d34 = latest_drift(inv)
+        assert d34 is not None
+        assert [s.ip for s in d34.vanished] == ["192.168.1.2"]
+        rec4 = reconcile(p, inv.sightings(s4), NET, inv.latest().ts).findings()
+        assert any(f.rule == "discovery.not-seen" for f in rec4)
+        assert "drift.vanished-device" not in {
+            x.rule for x in drift_findings_for_report(d34, p, rec4)
+        }
+
+
+def test_unprofiled_vanished_device_returning_later_stays_returned(tmp_path):
+    p = profile_with(systems={"hosts": [{"id": "gw", "address": f("192.168.1.1")}]})
+    with Inventory(tmp_path / "inv.db") as inv:
+        record(inv, sight("192.168.1.1"), sight("192.168.1.50", mac="aa:aa:aa:aa:aa:50"))
+        record(inv, sight("192.168.1.1"))  # miss 1
+        s3 = record(inv, sight("192.168.1.1"))  # miss 2 (reported once)
+        rec3 = reconcile(p, inv.sightings(s3), NET, inv.latest().ts).findings()
+        d23 = latest_drift(inv)
+        assert d23 is not None
+        assert any(
+            x.rule == "drift.vanished-device" for x in drift_findings_for_report(d23, p, rec3)
+        )
+
+        s4 = record(inv, sight("192.168.1.1"))  # miss 3 (suppressed)
+        rec4 = reconcile(p, inv.sightings(s4), NET, inv.latest().ts).findings()
+        d34 = latest_drift(inv)
+        assert d34 is not None
+        assert "drift.vanished-device" not in {
+            x.rule for x in drift_findings_for_report(d34, p, rec4)
+        }
+
+        record(inv, sight("192.168.1.1"), sight("192.168.1.50", mac="aa:aa:aa:aa:aa:50"))
+        d45 = latest_drift(inv)
+        assert d45 is not None
+        assert [s.ip for s in d45.returned] == ["192.168.1.50"]
+        assert d45.new_devices == []
+        assert d45.vanished == []
+
+
+def test_compare_sightings_fallback_emits_vanished_in_report():
+    p = profile_with(
+        systems={
+            "hosts": [
+                {"id": "gw", "address": f("192.168.1.1")},
+                {"id": "gone", "address": f("192.168.1.2")},
+            ]
+        }
+    )
+    new_sightings = [sight("192.168.1.1")]
+    d = compare_sightings(
+        [sight("192.168.1.1"), sight("192.168.1.2"), sight("192.168.1.50")],
+        new_sightings,
+        1,
+        2,
+        OLD_TS,
+        NEW_TS,
+        NET,
+    )
+    assert d.vanished_misses == {}
+    rec_findings = reconcile(p, new_sightings, NET, NEW_TS).findings()
+    filtered = [
+        x
+        for x in drift_findings_for_report(d, p, rec_findings)
+        if x.rule == "drift.vanished-device"
+    ]
+    assert len(filtered) == 1
+    assert filtered[0].subjects == ("192.168.1.50",)
+    assert filtered[0].title == "1 device(s) vanished since the last sweep"
+
+    d_pure = compare_sightings([sight("192.168.1.50")], [], 1, 2, OLD_TS, NEW_TS, NET)
+    assert d_pure.vanished_misses == {}
+    pure_filtered = [
+        x
+        for x in drift_findings_for_report(d_pure, Profile(), [])
+        if x.rule == "drift.vanished-device"
+    ]
+    assert len(pure_filtered) == 1
+    assert pure_filtered[0].subjects == ("192.168.1.50",)

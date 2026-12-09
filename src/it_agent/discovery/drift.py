@@ -23,9 +23,11 @@ what it probed:
   is "possibly vanished": hosts that drop ping or have a stale ARP entry
   flap, and one missed sweep is weak evidence. Misses are counted from the
   sweep history, not just the compared pair, so the weekly latest-pair
-  comparison still confirms a device that vanished two sweeps ago; a
-  confirmed-vanished device keeps appearing in drift while it stays
-  missing (reconcile's not-seen is the persistent record).
+  comparison still confirms a device that vanished two sweeps ago.
+  ``Drift.vanished`` keeps listing a confirmed-vanished device while it stays
+  missing; in reports, profiled devices persist via reconcile's ``not-seen``
+  finding while unprofiled devices are reported once, at the comparison where
+  they cross ``VANISHED_AFTER_MISSES``.
 * A sweep that skipped an address neither counts as a miss nor breaks an
   existing miss streak.
 * A device that moved to a new IP (matched unambiguously by MAC in the
@@ -102,6 +104,10 @@ class Drift:
     # Ports compared, and ports probed in only one sweep (not compared).
     compared_ports: tuple[int, ...] = ()
     uncompared_ports: tuple[int, ...] = ()
+    # Consecutive misses counted from sweep history for each IP classified
+    # into vanished or possibly_vanished (populated by drift_between;
+    # empty for direct compare_sightings callers).
+    vanished_misses: dict[str, int] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
         return not (
@@ -524,9 +530,9 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
     # just by the compared pair: a device that vanished before the old
     # sweep (seen in sweep 1, absent from 2 and 3) is still a candidate
     # when comparing 2 -> 3, and it turns vanished the sweep its miss
-    # count reaches VANISHED_AFTER_MISSES. A device confirmed vanished
-    # keeps appearing in drift while it stays missing — the change was
-    # confirmed, and reconcile's not-seen is the persistent record.
+    # count reaches VANISHED_AFTER_MISSES. Drift.vanished keeps listing a
+    # confirmed-vanished device while it stays missing; drift_findings_for_report
+    # uses vanished_misses so unprofiled devices are alerted once at crossing.
     new_by_mac: dict[str, list[str]] = {}
     for s in new_sightings:
         if s.mac:
@@ -534,6 +540,7 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
     history = _absent_history(inv, new.target, new_id)
     drift.vanished = []
     drift.possibly_vanished = []
+    drift.vanished_misses = {}
     for ip, (sighting, misses) in sorted(history.items(), key=lambda kv: _sort_key(kv[1][0])):
         if ip in {s.ip for s in drift.new_devices} or ip in set(drift.not_probed):
             continue
@@ -543,6 +550,7 @@ def drift_between(inv: Inventory, old_id: int, new_id: int) -> Drift:
             mac_norm = sighting.mac.lower()
             if len(new_by_mac.get(mac_norm, ())) == 1 and new_by_mac[mac_norm][0] != ip:
                 continue
+        drift.vanished_misses[ip] = misses
         if misses >= VANISHED_AFTER_MISSES:
             drift.vanished.append(sighting)
         else:
@@ -587,7 +595,10 @@ def drift_findings_for_report(
     vanished device reconcile already lists as not seen, and the
     profile-conflict finding is reconcile's not-seen in other words.
     What stays is change over time: port changes, MAC changes, moves,
-    possibly-vanished devices, and not-probed gaps.
+    possibly-vanished devices, and not-probed gaps. Unprofiled vanished
+    devices are emitted only on the comparison where their miss count equals
+    VANISHED_AFTER_MISSES (falling back to keeping them when Drift.vanished_misses
+    has no entry for the IP).
     """
     unrecognised = {
         ip for f in reconcile_findings if f.rule == "discovery.unrecognised" for ip in f.subjects
@@ -614,7 +625,15 @@ def drift_findings_for_report(
                     subjects=remaining,
                 )
         elif finding.rule == "drift.vanished-device":
-            remaining = tuple(ip for ip in finding.subjects if ip not in not_seen)
+            remaining = tuple(
+                ip
+                for ip in finding.subjects
+                if ip not in not_seen
+                and (
+                    ip not in drift.vanished_misses
+                    or drift.vanished_misses[ip] == VANISHED_AFTER_MISSES
+                )
+            )
             if not remaining:
                 continue
             if len(remaining) != len(finding.subjects):
