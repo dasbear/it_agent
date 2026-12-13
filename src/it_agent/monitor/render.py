@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from it_agent.monitor.engine import SSH_CHECKS, RunReport
+from it_agent.monitor.explain import explain_record
 from it_agent.monitor.model import Coverage, FindingRecord, Severity, Transition
 from it_agent.monitor.store import MonitorStore
 from it_agent.report.render import clean
@@ -499,6 +500,9 @@ def render_findings(findings: list[FindingRecord], stale_ids: set[int]) -> str:
                     f"[{times}first seen {f.first_seen[:10]}, last seen {f.last_seen[:10]}{stale}]"
                 )
             )
+            guidance = explain_record(f)
+            lines.append(clean(f"  Why it matters: {guidance.why}"))
+            lines.append(clean(f"  What to do: {guidance.action}"))
     return "\n".join(lines)
 
 
@@ -539,6 +543,9 @@ def render_digest(store: MonitorStore, *, days: int, now: datetime, title: str) 
                     else ""
                 )
                 lines.append(clean(f"- {explain(f.check, f.detail, f.display, f.target)}{stale}"))
+                guidance = explain_record(f)
+                lines.append(clean(f"  Why it matters: {guidance.why}"))
+                lines.append(clean(f"  What to do: {guidance.action}"))
             lines.append("")
     lines += ["## Changes in the period", ""]
     if not transitions and not improved:
