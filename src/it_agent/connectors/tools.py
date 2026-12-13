@@ -145,7 +145,9 @@ def connector_registry(
                     for g in facts.guests
                 ),
                 storages=tuple(
-                    PveStorageRecord(s.node, s.storage, s.type, s.status, s.used, s.total, s.avail)
+                    PveStorageRecord(
+                        s.node, s.storage, s.type, s.status, s.used, s.total, s.avail, s.shared
+                    )
                     for s in facts.storages
                 ),
                 backups=tuple(

@@ -108,7 +108,9 @@ def seed_collection(
             "INSERT INTO pve_guests VALUES (?,?,?,?,?,?,?)", [(cid, *g) for g in guests]
         )
         inv._db.executemany(
-            "INSERT INTO pve_storages VALUES (?,?,?,?,?,?,?,?)", [(cid, *s) for s in storages]
+            "INSERT INTO pve_storages (collection_id, node, storage, type, status,"
+            " used, total, avail) VALUES (?,?,?,?,?,?,?,?)",
+            [(cid, *s) for s in storages],
         )
         inv._db.executemany(
             "INSERT INTO pve_backups VALUES (?,?,?,?,?,?,?)", [(cid, *b) for b in backups]

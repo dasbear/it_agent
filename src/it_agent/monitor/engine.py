@@ -44,6 +44,7 @@ class RunReport:
     stale: list[FindingRecord] = field(default_factory=list)
     active_counts: dict[Severity, int] = field(default_factory=dict)
     evaluated: int = 0
+    ssh_ok_hosts: tuple[str, ...] = ()
 
     @property
     def has_critical(self) -> bool:
@@ -216,6 +217,17 @@ class MonitorEngine:
         counts: dict[Severity, int] = {}
         for f in active:
             counts[f.severity] = counts.get(f.severity, 0) + 1
+        ssh_ok_hosts = tuple(
+            sorted(
+                {
+                    ev.target
+                    for ev in evaluations
+                    if ev.check in SSH_CHECKS
+                    and not (ev.check == "disk" and ev.detail.get("kind") == "proxmox-storage")
+                },
+                key=_ip_key,
+            )
+        )
         return RunReport(
             run_id=run_id,
             ts=ts,
@@ -225,6 +237,7 @@ class MonitorEngine:
             stale=stale,
             active_counts=counts,
             evaluated=len(evaluations),
+            ssh_ok_hosts=ssh_ok_hosts,
         )
 
 

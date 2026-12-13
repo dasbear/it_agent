@@ -10,14 +10,233 @@ digest that crashes helps nobody.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from it_agent.monitor.engine import RunReport
-from it_agent.monitor.model import FindingRecord, Severity, Transition
+from it_agent.monitor.engine import SSH_CHECKS, RunReport
+from it_agent.monitor.model import Coverage, FindingRecord, Severity, Transition
 from it_agent.monitor.store import MonitorStore
 from it_agent.report.render import clean
 
 _SEV_LABEL = {Severity.CRIT: "Critical", Severity.WARN: "Warning", Severity.INFO: "Info"}
+
+_SSH_CHECK_LABELS: dict[str, str] = {
+    "disk": "disk space",
+    "patches": "updates",
+    "uptime": "uptime",
+}
+
+# Coverage reasons emitted by SSH-backed checks *after* a login succeeded (or
+# by the engine itself); these stay as specific per-item notes rather than
+# being folded into the SSH login summary.
+_POST_LOGIN_PREFIXES: tuple[str, ...] = (
+    "df failed (",
+    "df returned no parseable output",
+    "apt is not available",
+    "the uptime command failed",
+)
+_ENGINE_COVERAGE_PREFIXES: tuple[str, ...] = (
+    "unknown check ",
+    "check failed unexpectedly:",
+)
+
+
+@dataclass(frozen=True)
+class SshCoverageSummary:
+    """Per-host SSH coverage counts grouped by outcome class."""
+
+    checks: tuple[str, ...]
+    not_attempted_reason: str | None = None
+    ok: int = 0
+    key_rejected: int = 0
+    unreachable: int = 0
+    timed_out: int = 0
+    other: int = 0
+
+    @property
+    def failed(self) -> int:
+        return self.key_rejected + self.unreachable + self.timed_out + self.other
+
+    @property
+    def total(self) -> int:
+        return self.ok + self.failed
+
+
+def _classify_ssh_reason(reason: str) -> str:
+    low = reason.lower()
+    if "rejected the identity key" in low or "not in known_hosts" in low:
+        return "key_rejected"
+    if "timed out" in low or "did not finish within" in low:
+        return "timed_out"
+    if "cannot reach " in low or "unreachable" in low:
+        return "unreachable"
+    return "other"
+
+
+def partition_coverage(
+    checks: tuple[str, ...],
+    coverage: list[Coverage],
+    ssh_ok_hosts: set[str],
+) -> tuple[SshCoverageSummary | None, list[Coverage]]:
+    """Split coverage into a grouped SSH summary and remaining non-SSH items.
+
+    Per-host SSH connection/auth failures across disk, patches and uptime are
+    deduplicated by host so a host that failed three checks counts once.
+    Proxmox storage notes on ``disk`` and post-login command failures stay in
+    the remaining list untouched.
+    """
+    other_coverage: list[Coverage] = []
+    not_attempted_reason: str | None = None
+    failed_by_host: dict[str, str] = {}
+    ssh_checks_seen: set[str] = set()
+
+    for c in coverage:
+        if c.check not in SSH_CHECKS:
+            other_coverage.append(c)
+            continue
+        if c.check == "disk" and c.reason.startswith("Proxmox storage usage "):
+            other_coverage.append(c)
+            continue
+        if c.target == "-":
+            if c.reason.startswith(_ENGINE_COVERAGE_PREFIXES):
+                other_coverage.append(c)
+                continue
+            ssh_checks_seen.add(c.check)
+            if not_attempted_reason is None:
+                not_attempted_reason = c.reason
+            continue
+        if c.reason.startswith(_POST_LOGIN_PREFIXES):
+            other_coverage.append(c)
+            continue
+        ssh_checks_seen.add(c.check)
+        failed_by_host.setdefault(c.target, _classify_ssh_reason(c.reason))
+
+    ssh_checks = tuple(c for c in SSH_CHECKS if c in checks or c in ssh_checks_seen)
+    if not ssh_checks:
+        return None, other_coverage
+
+    if not_attempted_reason is not None and not ssh_ok_hosts and not failed_by_host:
+        return (
+            SshCoverageSummary(checks=ssh_checks, not_attempted_reason=not_attempted_reason),
+            other_coverage,
+        )
+
+    ok_only = set(ssh_ok_hosts) - set(failed_by_host)
+    counts = {"key_rejected": 0, "unreachable": 0, "timed_out": 0, "other": 0}
+    for outcome in failed_by_host.values():
+        counts[outcome] += 1
+    return (
+        SshCoverageSummary(
+            checks=ssh_checks,
+            ok=len(ok_only),
+            key_rejected=counts["key_rejected"],
+            unreachable=counts["unreachable"],
+            timed_out=counts["timed_out"],
+            other=counts["other"],
+        ),
+        other_coverage,
+    )
+
+
+def _computers(n: int) -> str:
+    return "1 computer" if n == 1 else f"{n} computers"
+
+
+def format_ssh_summary(summary: SshCoverageSummary) -> str | None:
+    """One plain-English summary line for the login-based (SSH) checks."""
+    if not summary.checks:
+        return None
+    names = ", ".join(_SSH_CHECK_LABELS.get(c, c) for c in summary.checks)
+    if len(summary.checks) == 1:
+        lead = f"The login-based check ({names})"
+        not_run = "was not run"
+    else:
+        lead = f"The login-based checks ({names})"
+        not_run = "were not run"
+
+    if summary.not_attempted_reason is not None:
+        if "SSH is not configured" in summary.not_attempted_reason:
+            return (
+                f"{lead} {not_run}: login access was not set up for this run "
+                "(pass --ssh-user and --ssh-identity)."
+            )
+        reason = summary.not_attempted_reason.rstrip(".")
+        return f"{lead} {not_run}: {reason}."
+
+    if summary.total == 0:
+        return None
+
+    if summary.failed == 0:
+        if summary.ok == 1:
+            return f"{lead} reached 1 computer."
+        return f"{lead} reached all {summary.ok} computers."
+
+    first = f"{lead} reached {summary.ok} of {_computers(summary.total)}."
+    failed = summary.failed
+    buckets = [
+        ("key_rejected", summary.key_rejected),
+        ("unreachable", summary.unreachable),
+        ("timed_out", summary.timed_out),
+        ("other", summary.other),
+    ]
+    non_zero = [(k, n) for k, n in buckets if n > 0]
+    if len(non_zero) == 1:
+        kind, n = non_zero[0]
+        if summary.ok > 0:
+            if kind == "key_rejected":
+                second = (
+                    "The other computer has not been set up for access yet."
+                    if n == 1
+                    else f"The other {n} have not been set up for access yet."
+                )
+            elif kind == "unreachable":
+                second = (
+                    "The other computer could not be reached."
+                    if n == 1
+                    else f"The other {n} could not be reached."
+                )
+            elif kind == "timed_out":
+                second = "The other computer timed out." if n == 1 else f"The other {n} timed out."
+            else:
+                second = (
+                    "The other computer could not be checked for another reason."
+                    if n == 1
+                    else f"The other {n} could not be checked for other reasons."
+                )
+        else:
+            if kind == "key_rejected":
+                second = (
+                    "It has not been set up for access yet."
+                    if n == 1
+                    else "None of them have been set up for access yet."
+                )
+            elif kind == "unreachable":
+                second = "It could not be reached." if n == 1 else "None of them could be reached."
+            elif kind == "timed_out":
+                second = "It timed out." if n == 1 else "All of them timed out."
+            else:
+                second = (
+                    "It could not be checked due to a login error."
+                    if n == 1
+                    else "None of them could be checked due to login errors."
+                )
+        return f"{first} {second}"
+
+    clauses: list[str] = []
+    if summary.key_rejected:
+        clauses.append(f"{summary.key_rejected} not set up for access yet")
+    if summary.unreachable:
+        clauses.append(f"{summary.unreachable} unreachable")
+    if summary.timed_out:
+        clauses.append(f"{summary.timed_out} timed out")
+    if summary.other:
+        clauses.append(
+            f"{summary.other} failed for another reason"
+            if summary.other == 1
+            else f"{summary.other} failed for other reasons"
+        )
+    prefix = f"Of the other {failed}" if summary.ok > 0 else f"Of those {failed}"
+    return f"{first} {prefix}: {', '.join(clauses)}."
 
 
 def _date(iso: str | None) -> str:
@@ -77,6 +296,12 @@ def _explain_known(check: str, detail: dict, name: str, target: str) -> str | No
         )
     if check == "disk":
         if detail.get("kind") == "proxmox-storage":
+            if detail.get("shared"):
+                where = f"on {name} ({target})" if name != target else f"({target})"
+                return (
+                    f"The shared storage '{detail.get('storage')}' {where} "
+                    f"is {detail.get('percent')}% full."
+                )
             return (
                 f"Proxmox storage {detail.get('storage')} on node {detail.get('node')} "
                 f"({target}) is {detail.get('percent')}% full."
@@ -183,6 +408,14 @@ def _transition_line(t: Transition) -> str:
     extra = ""
     if t.kind == "reactivated" and t.occurrences > 1:
         extra = f" (occurrence {t.occurrences})"
+    elif t.kind == "resolved" and t.detail.get("superseded"):
+        by = t.detail.get("superseded_by")
+        if by == "shared":
+            extra = " (replaced by the single shared-storage check)"
+        elif by == "per-node":
+            extra = " (replaced by per-node storage checks)"
+        else:
+            extra = " (superseded)"
     return f"{label}{arrow}  {explain(t.check, t.detail, t.display, t.target)}{extra}"
 
 
@@ -224,10 +457,21 @@ def render_run(report: RunReport) -> str:
         for f in report.stale:
             text = explain(f.check, f.detail, f.display, f.target)
             lines.append(clean(f"- [{f.severity.value.upper()}] {text}"))
-    if report.coverage:
+    ssh_summary, other_coverage = partition_coverage(
+        report.checks, report.coverage, set(report.ssh_ok_hosts)
+    )
+    ssh_line = (
+        format_ssh_summary(ssh_summary)
+        if ssh_summary is not None
+        and (ssh_summary.not_attempted_reason is not None or ssh_summary.failed > 0)
+        else None
+    )
+    if ssh_line or other_coverage:
         lines.append("")
         lines.append("COVERAGE (could not be checked):")
-        for c in report.coverage:
+        if ssh_line:
+            lines.append(clean(f"- {ssh_line}"))
+        for c in other_coverage:
             who = f"{c.display} ({c.target})" if c.display and c.display != c.target else c.target
             lines.append(clean(f"- {c.check} {who}: {c.reason}"))
     return "\n".join(lines)
@@ -304,12 +548,23 @@ def render_digest(store: MonitorStore, *, days: int, now: datetime, title: str) 
             lines.append(clean(f"- {_transition_line(t)}"))
         for t in improved:
             lines.append(clean(f"- {_transition_line(t)}"))
-    coverage = store.latest_coverage()
+    coverage = store.coverage_for_run(latest.id)
+    ssh_ok_hosts = store.ssh_evaluated_hosts(latest.id)
+    ssh_summary, other_coverage = partition_coverage(latest.checks, coverage, ssh_ok_hosts)
+    ssh_line = format_ssh_summary(ssh_summary) if ssh_summary is not None else None
     lines += ["", "## Coverage (latest run)", ""]
-    if not coverage:
+    if not other_coverage and (
+        ssh_summary is None
+        or (ssh_summary.not_attempted_reason is None and ssh_summary.failed == 0)
+    ):
         lines.append("Everything the latest run set out to check was checked.")
+        if ssh_line:
+            lines.append("")
+            lines.append(clean(ssh_line))
     else:
-        for c in coverage:
+        if ssh_line:
+            lines.append(clean(f"- {ssh_line}"))
+        for c in other_coverage:
             who = f"{c.display} ({c.target})" if c.display and c.display != c.target else c.target
             lines.append(clean(f"- {c.check} {who}: {c.reason}"))
     return "\n".join(lines)

@@ -77,6 +77,7 @@ def test_pre_change_database_upgrades_losslessly(tmp_path):
         (storage,) = stored.storages
         assert storage.storage == "local"
         assert storage.used is None and storage.total is None and storage.avail is None
+        assert storage.shared is False
         # The old collection never queried the backup endpoints: its
         # empty backup lists must say "not looked", not "nothing there".
         assert stored.backups == () and stored.backup_jobs == ()
@@ -119,8 +120,8 @@ def test_backup_facts_round_trip(tmp_path):
                 PveGuestRecord("pve1", 200, "qemu", "tmpl", "stopped", True),
             ),
             storages=(
-                PveStorageRecord("pve1", "local", "dir", "active", 400, 1000, 600),
-                PveStorageRecord("pve1", "pbs", "pbs", "active", None, None, None),
+                PveStorageRecord("pve1", "local", "dir", "active", 400, 1000, 600, False),
+                PveStorageRecord("pve1", "pbs", "pbs", "active", None, None, None, True),
             ),
             backups=(
                 PveBackupRecord("pve1", "local", "local:backup/a.vma", 100, 1795000000, 2048),
@@ -144,7 +145,9 @@ def test_backup_facts_round_trip(tmp_path):
     assert jobs["job-some"].enabled is False and jobs["job-some"].vmids == (100, 101)
     usage = {s.storage: s for s in stored.storages}
     assert (usage["local"].used, usage["local"].total, usage["local"].avail) == (400, 1000, 600)
+    assert usage["local"].shared is False
     assert usage["pbs"].used is None
+    assert usage["pbs"].shared is True
     assert {g.vmid: g.template for g in stored.guests} == {100: False, 200: True}
 
 

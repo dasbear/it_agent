@@ -390,6 +390,7 @@ class PveStorage:
     used: int | None = None
     total: int | None = None
     avail: int | None = None
+    shared: bool = False  # cluster-shared storage (Proxmox 1/0 flag)
 
 
 @dataclass(frozen=True)
@@ -710,6 +711,7 @@ class PveCollector:
                             "used": None,
                             "total": None,
                             "avail": None,
+                            "shared": _as_flag(item.get("shared")),
                         },
                     )
             nodes_out.append(
@@ -738,6 +740,8 @@ class PveCollector:
                 srow["used"] = _as_int(status_data.get("used"))
                 srow["total"] = _as_int(status_data.get("total"))
                 srow["avail"] = _as_int(status_data.get("avail"))
+                if _as_flag(status_data.get("shared")):
+                    srow["shared"] = True
             # A storage that declares its content types and does not
             # list backups cannot hold any: skip the call entirely.
             # When the types are unknown, ask — a clean API error is a
@@ -811,6 +815,7 @@ class PveCollector:
                 used=r["used"],
                 total=r["total"],
                 avail=r["avail"],
+                shared=r["shared"],
             )
             for r in sorted(storage_rows.values(), key=lambda r: (r["node"], r["storage"]))
         )

@@ -358,6 +358,7 @@ def _discover_proxmox(
                             "used": s.used,
                             "total": s.total,
                             "avail": s.avail,
+                            "shared": s.shared,
                         }
                         for s in facts.storages
                     ],

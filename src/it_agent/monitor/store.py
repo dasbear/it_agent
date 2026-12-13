@@ -150,6 +150,29 @@ class MonitorStore:
         run = self.latest_run()
         return self.coverage_for_run(run.id) if run else []
 
+    def ssh_evaluated_hosts(self, run_id: int) -> set[str]:
+        """Distinct hosts that produced at least one SSH-backed observation in ``run_id``.
+
+        Excludes Proxmox storage observations on the ``disk`` check, which come
+        from the Proxmox API rather than SSH.
+        """
+        rows = self._db.execute(
+            "SELECT DISTINCT check_name, target, detail FROM monitor_observations"
+            " WHERE run_id = ? AND check_name IN ('disk', 'patches', 'uptime')",
+            (run_id,),
+        ).fetchall()
+        hosts: set[str] = set()
+        for r in rows:
+            if r["check_name"] == "disk":
+                try:
+                    detail = json.loads(r["detail"])
+                except ValueError:
+                    detail = {}
+                if isinstance(detail, dict) and detail.get("kind") == "proxmox-storage":
+                    continue
+            hosts.add(r["target"])
+        return hosts
+
     # -- the dedupe state machine --------------------------------------------
 
     def apply_evaluations(
@@ -293,6 +316,111 @@ class MonitorStore:
                                 row["occurrences"],
                             )
                         )
+            transitions.extend(self._supersede_proxmox_storages(run_id, ts, evaluations))
+        return transitions
+
+    def _supersede_proxmox_storages(
+        self, run_id: int, ts: str, evaluations: list[Evaluation]
+    ) -> list[Transition]:
+        """Explicit, scoped supersession between per-node and shared Proxmox storage findings.
+
+        The global dedupe rule ("not evaluated -> goes stale, never self-resolves")
+        stays untouched everywhere else. This path fires ONLY when the current run
+        actually evaluated a Proxmox storage:
+
+        * Evaluated at cluster level (``shared=True``): resolve any still-active
+          per-node findings for that same storage as superseded.
+        * Evaluated per-node (``shared`` absent/False, and not shared in this run):
+          resolve any still-active cluster-level shared finding for that same
+          storage as superseded.
+        """
+        shared_evals: dict[str, tuple[str, str]] = {}  # storage -> (target, subject)
+        local_storages: set[str] = set()
+        for ev in evaluations:
+            if ev.check != "disk" or ev.detail.get("kind") != "proxmox-storage":
+                continue
+            storage_name = ev.detail.get("storage")
+            if not isinstance(storage_name, str) or not storage_name:
+                continue
+            if ev.detail.get("shared"):
+                shared_evals[storage_name] = (ev.target, ev.subject)
+            else:
+                local_storages.add(storage_name)
+        local_only = local_storages - set(shared_evals)
+        if not shared_evals and not local_only:
+            return []
+
+        rows = self._db.execute(
+            "SELECT * FROM monitor_findings WHERE check_name = 'disk' AND status = 'active'"
+            " ORDER BY target, subject"
+        ).fetchall()
+        transitions: list[Transition] = []
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"])
+            except ValueError:
+                detail = {}
+            if not isinstance(detail, dict):
+                detail = {}
+            superseded_by: str | None = None
+            if shared_evals:
+                for storage_name, (cluster_target, cluster_subject) in shared_evals.items():
+                    if row["target"] == cluster_target and row["subject"] == cluster_subject:
+                        continue
+                    is_pve_per_node = (
+                        detail.get("kind") == "proxmox-storage"
+                        and not detail.get("shared")
+                        and detail.get("storage") == storage_name
+                    )
+                    # Also match legacy per-node rows shaped as "<node>/<storage>"
+                    # on the same Proxmox target even if detail lacked storage/kind.
+                    # Leading "/" (SSH mount points) has an empty node_part and
+                    # never matches.
+                    node_part, sep, storage_part = row["subject"].partition("/")
+                    is_subject_per_node = (
+                        row["target"] == cluster_target
+                        and bool(sep)
+                        and bool(node_part)
+                        and storage_part == storage_name
+                    )
+                    if is_pve_per_node or is_subject_per_node:
+                        superseded_by = "shared"
+                        break
+            if superseded_by is None and local_only:
+                if (
+                    detail.get("kind") == "proxmox-storage"
+                    and detail.get("shared")
+                    and detail.get("storage") in local_only
+                ):
+                    superseded_by = "per-node"
+            if superseded_by is None:
+                continue
+            self._db.execute(
+                "UPDATE monitor_findings SET status = 'resolved', resolved_ts = ?,"
+                " last_seen = ?, last_run_id = ? WHERE id = ?",
+                (ts, ts, run_id, row["id"]),
+            )
+            t_detail = {**detail, "superseded": True, "superseded_by": superseded_by}
+            ev_stub = Evaluation(
+                check=row["check_name"],
+                target=row["target"],
+                subject=row["subject"],
+                severity=None,
+                detail=t_detail,
+                display=row["display"],
+            )
+            transitions.append(
+                self._record_transition(
+                    run_id,
+                    ts,
+                    row["id"],
+                    "resolved",
+                    Severity(row["severity"]),
+                    None,
+                    ev_stub,
+                    row["occurrences"],
+                )
+            )
         return transitions
 
     def _record_transition(

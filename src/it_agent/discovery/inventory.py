@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS pve_storages (
     collection_id INTEGER NOT NULL REFERENCES pve_collections(id),
     node TEXT NOT NULL, storage TEXT NOT NULL, type TEXT, status TEXT,
     used INTEGER, total INTEGER, avail INTEGER,
+    shared INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (collection_id, node, storage)
 );
 -- Backup archives seen on storages, per collection. ctime is the
@@ -181,6 +182,7 @@ class PveStorageRecord:
     used: int | None = None  # bytes; None = usage was not recorded
     total: int | None = None
     avail: int | None = None
+    shared: bool = False  # True when Proxmox marks this storage cluster-shared
 
 
 @dataclass(frozen=True)
@@ -331,6 +333,7 @@ class Inventory:
             ("pve_storages", "used", "INTEGER"),
             ("pve_storages", "total", "INTEGER"),
             ("pve_storages", "avail", "INTEGER"),
+            ("pve_storages", "shared", "INTEGER NOT NULL DEFAULT 0"),
         ):
             cols = {r[1] for r in self._db.execute(f"PRAGMA table_info({table})")}
             if column not in cols:
@@ -558,9 +561,19 @@ class Inventory:
             )
             self._db.executemany(
                 "INSERT INTO pve_storages (collection_id, node, storage, type, status,"
-                " used, total, avail) VALUES (?,?,?,?,?,?,?,?)",
+                " used, total, avail, shared) VALUES (?,?,?,?,?,?,?,?,?)",
                 [
-                    (collection_id, s.node, s.storage, s.type, s.status, s.used, s.total, s.avail)
+                    (
+                        collection_id,
+                        s.node,
+                        s.storage,
+                        s.type,
+                        s.status,
+                        s.used,
+                        s.total,
+                        s.avail,
+                        1 if s.shared else 0,
+                    )
                     for s in storages
                 ],
             )
@@ -618,7 +631,14 @@ class Inventory:
         )
         storages = tuple(
             PveStorageRecord(
-                r["node"], r["storage"], r["type"], r["status"], r["used"], r["total"], r["avail"]
+                r["node"],
+                r["storage"],
+                r["type"],
+                r["status"],
+                r["used"],
+                r["total"],
+                r["avail"],
+                bool(r["shared"]),
             )
             for r in self._db.execute(
                 "SELECT * FROM pve_storages WHERE collection_id = ? ORDER BY node, storage",

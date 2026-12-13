@@ -40,6 +40,7 @@ from it_agent.discovery.inventory import (
     PveBackupRecord,
     PveCollectionRecord,
     PveGuestRecord,
+    PveStorageRecord,
 )
 from it_agent.monitor.config import Thresholds
 from it_agent.monitor.model import Coverage, Evaluation, Severity
@@ -501,17 +502,32 @@ def check_disk(ctx: Context) -> CheckOutcome:
     return outcome
 
 
+def _disk_severity(percent: float, th: Thresholds) -> Severity | None:
+    if percent >= th.disk_crit_percent:
+        return Severity.CRIT
+    if percent >= th.disk_warn_percent:
+        return Severity.WARN
+    return None
+
+
 def _disk_proxmox(ctx: Context, outcome: CheckOutcome) -> None:
     """Proxmox storage usage, from the usage stored per storage.
 
-    A storage whose collection recorded used/total is evaluated like
-    any other disk (same thresholds, subject ``node/storage``). A
-    storage without recorded usage — its status read failed, or the
-    collection predates usage collection — is coverage, never a
-    finding; when no storage of a target has usage at all, the
-    standing note says so, as it did before usage was collected.
-    A total of zero is not a measurement either (a status read that
-    reports no capacity cannot judge fullness).
+    Node-local storages are evaluated per node (subject ``node/storage``).
+    Cluster-shared storages (any node in the collection records
+    ``shared=True``) are evaluated once per run, keyed by storage name
+    (subject ``storage``), so a shared mount across several nodes produces
+    one finding rather than one per node. When nodes report slightly
+    different fullness for the same shared storage (e.g. CIFS reporting),
+    the maximum reported percentage is used — the conservative reading so
+    fullness is never under-reported.
+
+    A storage without recorded usage — its status read failed, or the
+    collection predates usage collection — is coverage, never a finding;
+    when no storage of a target has usage at all, the standing note says
+    so, as it did before usage was collected. A total of zero is not a
+    measurement either (a status read that reports no capacity cannot
+    judge fullness).
     """
     for target in ctx.inventory.proxmox_targets():
         record = ctx.inventory.latest_proxmox_facts(target)
@@ -519,36 +535,74 @@ def _disk_proxmox(ctx: Context, outcome: CheckOutcome) -> None:
             continue
         display = ctx.display_name(target)
         missing: list[str] = []
+        evaluated_any = False
+        by_storage: dict[str, list[PveStorageRecord]] = {}
         for s in record.storages:
-            if s.used is None or s.total is None or s.total <= 0:
-                missing.append(f"{s.node}/{s.storage}")
-                continue
-            percent = round(100.0 * s.used / s.total, 1)
-            if percent >= ctx.thresholds.disk_crit_percent:
-                severity: Severity | None = Severity.CRIT
-            elif percent >= ctx.thresholds.disk_warn_percent:
-                severity = Severity.WARN
-            else:
-                severity = None
-            outcome.evaluations.append(
-                Evaluation(
-                    "disk",
-                    target,
-                    f"{s.node}/{s.storage}",
-                    severity,
-                    {
-                        "kind": "proxmox-storage",
-                        "node": s.node,
-                        "storage": s.storage,
-                        "percent": percent,
-                        "used": s.used,
-                        "total": s.total,
-                        "avail": s.avail,
-                    },
-                    display,
+            by_storage.setdefault(s.storage, []).append(s)
+        for storage_name in sorted(by_storage):
+            entries = by_storage[storage_name]
+            if any(e.shared for e in entries):
+                measured: list[tuple[float, float, PveStorageRecord]] = [
+                    (round(100.0 * e.used / e.total, 1), e.used / e.total, e)
+                    for e in entries
+                    if e.used is not None and e.total is not None and e.total > 0
+                ]
+                if not measured:
+                    missing.append(storage_name)
+                    continue
+                # Conservative choice: nodes mounting the same shared storage
+                # (e.g. CIFS/NFS) can report slightly different usage figures;
+                # take the maximum reported percentage so fullness is never
+                # under-reported.
+                percent, _ratio, chosen = max(
+                    measured, key=lambda item: (item[0], item[1], item[2].node)
                 )
-            )
-        if not record.storages or len(missing) == len(record.storages):
+                evaluated_any = True
+                outcome.evaluations.append(
+                    Evaluation(
+                        "disk",
+                        target,
+                        storage_name,
+                        _disk_severity(percent, ctx.thresholds),
+                        {
+                            "kind": "proxmox-storage",
+                            "shared": True,
+                            "storage": storage_name,
+                            "nodes": sorted({e.node for e in entries}),
+                            "percent": percent,
+                            "used": chosen.used,
+                            "total": chosen.total,
+                            "avail": chosen.avail,
+                        },
+                        display,
+                    )
+                )
+                continue
+            for s in entries:
+                if s.used is None or s.total is None or s.total <= 0:
+                    missing.append(f"{s.node}/{s.storage}")
+                    continue
+                percent = round(100.0 * s.used / s.total, 1)
+                evaluated_any = True
+                outcome.evaluations.append(
+                    Evaluation(
+                        "disk",
+                        target,
+                        f"{s.node}/{s.storage}",
+                        _disk_severity(percent, ctx.thresholds),
+                        {
+                            "kind": "proxmox-storage",
+                            "node": s.node,
+                            "storage": s.storage,
+                            "percent": percent,
+                            "used": s.used,
+                            "total": s.total,
+                            "avail": s.avail,
+                        },
+                        display,
+                    )
+                )
+        if not record.storages or not evaluated_any:
             outcome.coverage.append(
                 Coverage(
                     "disk",
