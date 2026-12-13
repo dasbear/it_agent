@@ -71,7 +71,12 @@ from it_agent.runbooks import (
 )
 from it_agent.scope import Scope, ScopeError, load_scope
 from it_agent.secrets import default_secrets
-from it_agent.setup import ScopeSetupWizard, SystemScopeOps
+from it_agent.setup import (
+    DigestScheduleWizard,
+    ScopeSetupWizard,
+    SystemScheduleOps,
+    SystemScopeOps,
+)
 from it_agent.tools.builtin import registry
 
 EXIT_OK, EXIT_ERROR, EXIT_DENIED, EXIT_TOOL_ERROR = 0, 1, 3, 4
@@ -1041,6 +1046,52 @@ def _setup_scope(args: argparse.Namespace, home: Path, audit: AuditLog, ks: Kill
     return EXIT_ERROR
 
 
+def _setup_schedule_digest(
+    args: argparse.Namespace, home: Path, audit: AuditLog, ks: KillSwitch
+) -> int:
+    who = _operator()
+    reason = args.reason or "scheduling weekly health summary"
+    if ks.engaged():
+        audit.append(
+            actor=who,
+            action="setup_schedule_digest",
+            tier=1,
+            target="digest_schedule",
+            reason=reason,
+            result="denied:kill_switch",
+            details={},
+        )
+        print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+        return EXIT_DENIED
+    if not sys.stdin.isatty():
+        audit.append(
+            actor=who,
+            action="setup_schedule_digest",
+            tier=1,
+            target="digest_schedule",
+            reason=reason,
+            result="denied:non_interactive",
+            details={},
+        )
+        print(
+            "This setup needs a person at the keyboard to choose when your weekly "
+            "summary runs. Run `it-agent setup schedule digest` in a terminal window.",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    wizard = DigestScheduleWizard(
+        home=home,
+        audit=audit,
+        actor=who,
+        reason=reason,
+        ops=SystemScheduleOps(),
+    )
+    result = wizard.run()
+    if result.status in ("scheduled", "changed", "kept", "disabled", "cancelled"):
+        return EXIT_OK
+    return EXIT_ERROR
+
+
 def _monitor_gate_target(scope: Scope, inv: Inventory) -> str:
     """What a monitor run is 'about' for the gate's scope check.
 
@@ -1155,7 +1206,19 @@ def _monitor_read(args: argparse.Namespace, home: Path) -> int:
                 stale = {f.id for f in active if mstore.is_stale(f)}
                 print(render_findings(active, stale))
             else:
-                print(render_digest(mstore, days=args.days, now=datetime.now(UTC), title=title))
+                now = datetime.now(UTC)
+                digest_text = render_digest(mstore, days=args.days, now=now, title=title)
+                if args.output:
+                    date_str = datetime.now().astimezone().strftime("%Y-%m-%d")
+                    out_path = Path(args.output.replace("{date}", date_str))
+                    try:
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text(digest_text + "\n", encoding="utf-8")
+                    except OSError as e:
+                        print(f"monitor: cannot write digest to {out_path}: {e}", file=sys.stderr)
+                        return EXIT_ERROR
+                else:
+                    print(digest_text)
     except sqlite3.Error as e:
         print(f"monitor: {e}", file=sys.stderr)
         return EXIT_ERROR
@@ -1527,6 +1590,13 @@ def build_parser() -> argparse.ArgumentParser:
     mdig = msub.add_parser("digest", help="weekly digest as Markdown")
     mdig.add_argument("--days", type=int, default=7, help="period to cover (default: 7)")
     mdig.add_argument("--profile", help="profile directory (default: <home>/profile)")
+    mdig.add_argument(
+        "--output",
+        help=(
+            "write the digest to this file instead of stdout "
+            "(creates parent folder; {date} expands to YYYY-MM-DD)"
+        ),
+    )
 
     en = sub.add_parser(
         "enroll", help="guided setup a non-technical operator can run, step by step"
@@ -1567,6 +1637,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ssc.add_argument(
         "--reason", help="why this boundary list is being created (goes in the record)"
+    )
+    ssch = ssub.add_parser(
+        "schedule",
+        help="set up automatic recurring schedules in plain language",
+    )
+    ssch_sub = ssch.add_subparsers(dest="schedule_cmd", required=True)
+    sdig = ssch_sub.add_parser(
+        "digest",
+        help="schedule the weekly health summary in plain language",
+    )
+    sdig.add_argument(
+        "--reason", help="why this weekly summary schedule is being changed (goes in the record)"
     )
 
     chk = sub.add_parser("scope", help="scope helpers")
@@ -1726,6 +1808,8 @@ def main(argv: list[str] | None = None) -> int:
             return _enroll_scope(args, home, audit, ks)
         if args.cmd == "setup" and args.setup_cmd == "scope":
             return _setup_scope(args, home, audit, ks)
+        if args.cmd == "setup" and args.setup_cmd == "schedule" and args.schedule_cmd == "digest":
+            return _setup_schedule_digest(args, home, audit, ks)
         if args.cmd == "monitor" and args.monitor_cmd in ("findings", "digest"):
             return _monitor_read(args, home)
         if args.cmd == "runbook" and args.runbook_cmd in (
