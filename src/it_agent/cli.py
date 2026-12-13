@@ -71,6 +71,7 @@ from it_agent.runbooks import (
 )
 from it_agent.scope import Scope, ScopeError, load_scope
 from it_agent.secrets import default_secrets
+from it_agent.setup import ScopeSetupWizard, SystemScopeOps
 from it_agent.tools.builtin import registry
 
 EXIT_OK, EXIT_ERROR, EXIT_DENIED, EXIT_TOOL_ERROR = 0, 1, 3, 4
@@ -995,6 +996,51 @@ def _enroll_scope(args: argparse.Namespace, home: Path, audit: AuditLog, ks: Kil
     return EXIT_OK
 
 
+def _setup_scope(args: argparse.Namespace, home: Path, audit: AuditLog, ks: KillSwitch) -> int:
+    who = _operator()
+    scope_path = Path(args.scope) if args.scope else home / "scope.yaml"
+    reason = args.reason or "creating initial network boundary"
+    if ks.engaged():
+        audit.append(
+            actor=who,
+            action="setup_scope",
+            tier=1,
+            target=str(scope_path),
+            reason=reason,
+            result="denied:kill_switch",
+            details={},
+        )
+        print("denied: kill_switch: kill switch is engaged", file=sys.stderr)
+        return EXIT_DENIED
+    if not sys.stdin.isatty():
+        audit.append(
+            actor=who,
+            action="setup_scope",
+            tier=1,
+            target=str(scope_path),
+            reason=reason,
+            result="denied:non_interactive",
+            details={},
+        )
+        print(
+            "This setup needs a person at the keyboard to review and confirm the network "
+            "boundary. Run `it-agent setup scope` in a terminal window.",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    wizard = ScopeSetupWizard(
+        scope_path=scope_path,
+        audit=audit,
+        actor=who,
+        reason=reason,
+        ops=SystemScopeOps(),
+    )
+    result = wizard.run()
+    if result.status in ("created", "cancelled"):
+        return EXIT_OK
+    return EXIT_ERROR
+
+
 def _monitor_gate_target(scope: Scope, inv: Inventory) -> str:
     """What a monitor run is 'about' for the gate's scope check.
 
@@ -1510,6 +1556,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     esc.add_argument("--profile", help="profile directory (default: <home>/profile)")
 
+    sp = sub.add_parser(
+        "setup",
+        help="first-time setup flows a non-technical operator can run, step by step",
+    )
+    ssub = sp.add_subparsers(dest="setup_cmd", required=True)
+    ssc = ssub.add_parser(
+        "scope",
+        help="create the initial network boundary list in plain language",
+    )
+    ssc.add_argument(
+        "--reason", help="why this boundary list is being created (goes in the record)"
+    )
+
     chk = sub.add_parser("scope", help="scope helpers")
     csub = chk.add_subparsers(dest="scope_cmd", required=True)
     cc = csub.add_parser("check", help="is a target in scope?")
@@ -1665,6 +1724,8 @@ def main(argv: list[str] | None = None) -> int:
             return _report(args, home, audit)
         if args.cmd == "enroll" and args.enroll_cmd == "scope":
             return _enroll_scope(args, home, audit, ks)
+        if args.cmd == "setup" and args.setup_cmd == "scope":
+            return _setup_scope(args, home, audit, ks)
         if args.cmd == "monitor" and args.monitor_cmd in ("findings", "digest"):
             return _monitor_read(args, home)
         if args.cmd == "runbook" and args.runbook_cmd in (
