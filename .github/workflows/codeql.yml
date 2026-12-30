@@ -1,0 +1,33 @@
+name: CodeQL
+
+# SAST for this repo on GitHub. Replaces the GitLab Security/SAST
+# template job that .gitlab-ci.yml used to include; free because the
+# repo is public. Secret detection is covered separately by GitHub
+# secret scanning + push protection (repo settings, not a workflow).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    name: Analyze (python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: python
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:python"
