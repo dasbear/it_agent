@@ -1,0 +1,85 @@
+name: CI
+
+# Mirrors scripts/verify.sh stage-for-stage, FUNCTIONAL first, then UNIT.
+# verify.sh stays the local source of truth; this workflow is its
+# GitHub Actions translation (it replaced .gitlab-ci.yml at the move to
+# GitHub). GitLab's SAST / Secret-Detection templates have no workflow
+# equivalent here on purpose: SAST is covered by CodeQL
+# (.github/workflows/codeql.yml) and secret detection by GitHub secret
+# scanning + push protection, both native to the repo.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  functional:
+    name: FUNCTIONAL (primary gate)
+    runs-on: ubuntu-latest
+    env:
+      # Same pin verify.sh applies: this checkout's src/ first, so a
+      # reused venv's editable .pth can never shadow the code under test.
+      PYTHONPATH: ${{ github.workspace }}/src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v7
+      - name: SETUP - uv sync
+        run: uv sync
+      - name: FUNCTIONAL - pytest CLI/integration tests (real entrypoint, real state)
+        run: >-
+          uv run pytest -q
+          tests/test_cli.py tests/test_discovery_cli.py tests/test_enroll_cli.py
+          tests/test_enroll_scope_cli.py tests/test_monitor_cli.py
+          tests/test_nmap_cli.py tests/test_npm_cli.py tests/test_proxmox_cli.py
+          tests/test_runbooks_cli.py tests/test_ssh_cli.py tests/test_unifi_cli.py
+      - name: FUNCTIONAL - it-agent entrypoint smoke (fixture home + scope)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/home"
+          printf 'version: 1\nname: verify-smoke\nnetworks:\n  - 192.168.1.0/24\n' > "$tmp/home/scope.yaml"
+          export IT_AGENT_HOME="$tmp/home"
+          uv run it-agent --help >/dev/null
+          uv run it-agent run hello --target 192.168.1.5 --reason verify-smoke \
+            | grep -q "hello from the gate, target=192.168.1.5"
+          uv run it-agent audit verify | grep -q "audit log OK"
+          rc_oos=0
+          uv run it-agent run hello --target 10.0.0.1 --reason verify-smoke \
+            >/dev/null 2>&1 || rc_oos=$?
+          unset IT_AGENT_HOME
+          rm -rf "$tmp"
+          if [[ "$rc_oos" -ne 3 ]]; then
+            echo "smoke: out-of-scope target not denied with exit 3 (got $rc_oos)" >&2
+            exit 1
+          fi
+          echo "smoke: in-scope run OK, audit verify OK, out-of-scope denied (exit 3)"
+
+  unit:
+    name: UNIT + LINT (supporting)
+    needs: functional
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: ${{ github.workspace }}/src
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v7
+      - name: SETUP - uv sync
+        run: uv sync
+      - name: UNIT/LINT - ruff check
+        run: uv run ruff check .
+      - name: UNIT/LINT - ruff format --check
+        run: uv run ruff format --check .
+      - name: UNIT - pytest -q (full suite)
+        run: uv run pytest -q

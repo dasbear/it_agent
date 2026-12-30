@@ -19,16 +19,20 @@
 #     out-of-scope target must be denied with exit 3. No network, no
 #     production data, nothing written outside the temp dir.
 #
-# Mirrors .gitlab-ci.yml exactly (all CI steps still run):
-#   before_script (all jobs): pip install uv (CI image only) + `uv sync`
-#   lint job:   uv run ruff check .
+# Mirrors .github/workflows/ci.yml exactly (all CI steps still run):
+#   setup (both jobs): setup-python 3.12 + setup-uv, then `uv sync`
+#   FUNCTIONAL job: the CLI/integration pytest subset, then the smoke
+#   UNIT job:   uv run ruff check .
 #               uv run ruff format --check .
-#   pytest job: uv run pytest -q        (full suite, in the UNIT stage)
+#               uv run pytest -q        (full suite)
 #
-# NOT run locally (CI-only, cannot be faked): the GitLab-managed
-# Security/SAST and Security/Secret-Detection template jobs. They run on
-# GitLab's runners/scanners and have no local equivalent — this script
-# only notes them; a green local run does not mean they passed.
+# NOT run locally (CI-only, cannot be faked): SAST and secret
+# detection. On GitHub those are CodeQL (.github/workflows/codeql.yml)
+# and native secret scanning + push protection — the successors to
+# the GitLab Security/SAST and Security/Secret-Detection template
+# jobs this repo used before the move to GitHub. They run on
+# GitHub's side and have no local equivalent — this script only
+# notes them; a green local run does not mean they passed.
 #
 # Worktree PYTHONPATH quirk: this project's venv is an editable install
 # whose .pth may point at the MAIN checkout's src/. `uv sync` inside a
