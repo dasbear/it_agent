@@ -284,7 +284,7 @@ def parse_nmap_xml(data: bytes, probed_ports: tuple[int, ...]) -> list[Sighting]
     if not data.strip():
         raise NmapFailed("nmap produced no output; sweep not recorded")
     try:
-        root = ET.fromstring(data)  # noqa: S314 - DOCTYPE rejected above, stdlib parser
+        root = ET.fromstring(data)  # noqa: S314 # nosec B314 -- entities and DTDs (SYSTEM/PUBLIC/internal subset) are rejected above before parsing, and stdlib ElementTree does not resolve external entities
     except ET.ParseError:
         raise NmapFailed("nmap output is not well-formed XML; sweep not recorded") from None
     if root.tag != "nmaprun":

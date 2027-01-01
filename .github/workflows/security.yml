@@ -32,3 +32,42 @@ jobs:
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
       - name: gitleaks git — full history
         run: /tmp/gitleaks git --no-banner --redact .
+
+  bandit:
+    name: bandit (Python security lint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - name: Bandit — fail on medium+ severity
+        run: |
+          uv tool install bandit==1.9.4
+          bandit -r . --severity-level medium -x ./.venv,./node_modules,./tests
+
+  dependency-review:
+    name: dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Dependency review — fail on high+
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+
+  new-dependency-check:
+    name: new-dependency registry check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Registry age/existence check on new dependencies
+        env:
+          OVERRIDE: ${{ contains(github.event.pull_request.labels.*.name, 'dependency-age-override') }}
+          SECURITY_FIX: ${{ contains(github.event.pull_request.labels.*.name, 'security-fix') }}
+        run: python3 .github/scripts/new-dependency-check.py "origin/${{ github.base_ref }}"
