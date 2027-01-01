@@ -1,0 +1,16 @@
+# Baseline dispositions from the Dec 30, 2026 full-history gitleaks sweep
+# (SECURITY-PLAN.md §1.3 layer (c); report: security-phase0/gitleaks-baseline.md
+# in the migration workspace). Each fingerprint below is a SYNTHETIC test
+# fixture — secret-shaped strings that exist to be caught:
+#   - tests/test_profile_refs_lint.py: a parametrize gallery of credential
+#     shapes the refs linter must flag (alongside "password: hunter2" and
+#     other canonical fakes).
+#   - tests/test_profile_store.py:111: a GitLab-token-shaped string the
+#     store must reject on load.
+# Fingerprints pin commit+file+rule+line, so editing or moving a fixture
+# makes the gate fire again and forces a fresh disposition. Any OTHER
+# finding is a real finding: stop and follow the incident procedure.
+346cedb92e14896eacc73dde8a9199bc52869136:tests/test_profile_store.py:gitlab-pat:111
+346cedb92e14896eacc73dde8a9199bc52869136:tests/test_profile_refs_lint.py:gitlab-pat:44
+346cedb92e14896eacc73dde8a9199bc52869136:tests/test_profile_refs_lint.py:gitlab-runner-authentication-token:45
+346cedb92e14896eacc73dde8a9199bc52869136:tests/test_profile_refs_lint.py:aws-access-token:47
